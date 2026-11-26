@@ -1,5 +1,13 @@
 # RG35xx SDR
 
+## ⬇️ Download
+
+**[Click here for the latest version](https://github.com/DevPaulTan/RG35xxSDR/releases/latest)**, then under **Assets** click `RG35xxSDR-vX.X.X.zip` to download it.
+
+1. Unzip it. Inside is an `APPS` folder.
+2. Copy everything inside `APPS` into `Roms/APPS` on your SD card.
+3. Start the app from **App Center** on your device.
+
 A shortwave / web-SDR radio app for Anbernic RG35XX handhelds. It connects over Wi-Fi to public **KiwiSDR** and **OpenWebRX** receivers around the world and turns the handheld into a pocket world-band radio.
 
 - Browse and favourite receivers worldwide; spectrum and waterfall display
