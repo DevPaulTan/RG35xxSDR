@@ -1,0 +1,28 @@
+# build output (ready-to-run zips go to GitHub Releases instead)
+build/
+dist/
+*.o
+*.zip
+
+# personal runtime data and logs - never commit
+*.log
+log.txt
+settings.cfg
+controls.cfg
+buttons.cfg
+progress.txt
+data/
+downloads/
+cache/
+rx_memory.txt
+songs/
+# device/home-network specific dev scripts
+tools/wifi_*.sh
+tools/restore_defaults.sh
+tools/bt_audio_*.sh
+tools/wifi_bt_probe.sh
+tools/atcrec.c
+# large prebuilt third-party libraries (shipped in the release zip)
+package/**/*.so
+package/**/*.so.*
+package/bt/bluealsa

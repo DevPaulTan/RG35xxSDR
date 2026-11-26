@@ -1,0 +1,401 @@
+#include "directory.h"
+#include "country.h"
+#include "json.h"
+#include "textutil.h"
+#include "ws.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+#define KIWI_LIST_HOST "rx.linkfanel.net"
+#define KIWI_LIST_PATH "/kiwisdr_com.js"
+#define KIWI_CACHE "kiwi_list.js"
+
+/* ---------- small helpers ---------- */
+
+static double dist_km(double la1, double lo1, double la2, double lo2)
+{
+    const double r = 6371.0, k = M_PI / 180.0;
+    double dla = (la2 - la1) * k, dlo = (lo2 - lo1) * k;
+    double a = sin(dla / 2) * sin(dla / 2) + cos(la1 * k) * cos(la2 * k) * sin(dlo / 2) * sin(dlo / 2);
+    return 2 * r * atan2(sqrt(a), sqrt(1 - a));
+}
+
+/* Keeps printable ASCII only (the font has no other glyphs), collapses spaces and
+ * trims decoration such as leading symbols or bars. */
+static void clean_text(char *s)
+{
+    ascii_fold(s); /* ñ -> n, é -> e ... (the font is ASCII only) */
+    char *o = s;
+    int sp = 1;
+    for (char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c > 126) c = ' ';
+        if (c == ' ') {
+            if (sp) continue;
+            sp = 1;
+        } else {
+            sp = 0;
+        }
+        *o++ = (char)c;
+    }
+    *o = 0;
+    while (o > s && o[-1] == ' ') *--o = 0;
+    char *start = s;
+    while (*start && !isalnum((unsigned char)*start)) start++;
+    if (start != s) memmove(s, start, strlen(start) + 1);
+}
+
+static const char *skip_ws(const char *p)
+{
+    while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+    return p;
+}
+
+/* p at opening quote; copies the string (escapes simplified) and returns past it */
+static const char *parse_str(const char *p, char *out, size_t n)
+{
+    size_t o = 0;
+    p++;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) {
+            c = *p++;
+            if (c == 'u') {
+                for (int i = 0; i < 4 && *p; i++) p++;
+                c = ' ';
+            } else if (c == 'n' || c == 't' || c == 'r') {
+                c = ' ';
+            }
+        }
+        if (out && o + 1 < n) out[o++] = c;
+    }
+    if (out) out[o] = 0;
+    if (*p == '"') p++;
+    return p;
+}
+
+static const char *skip_value(const char *p)
+{
+    if (*p == '"') return parse_str(p, NULL, 0);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') { p = parse_str(p, NULL, 0); continue; }
+            if (*p == '{' || *p == '[') depth++;
+            if (*p == '}' || *p == ']') { depth--; if (depth == 0) return p + 1; }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+/* KiwiSDR: plain http only (proxies redirect within http). */
+static int split_url(const char *url, char *host, size_t hn, int *port, char *path, size_t pn)
+{
+    int tls = 0;
+    if (!url_split(url, host, hn, port, path, pn, &tls)) return 0;
+    return !tls;
+}
+
+/* Distance from home, or -1 when home is unknown (NAN) or the receiver has no position. */
+static double home_dist(double my_lat, double my_lon, const dir_entry *e)
+{
+    if (!e->has_pos || isnan(my_lat) || isnan(my_lon)) return -1;
+    return dist_km(my_lat, my_lon, e->lat, e->lon);
+}
+
+/* Nearest first when distances are known; otherwise by country, then name.
+ * Entries without a distance / country go last. */
+static int cmp_dist(const void *a, const void *b)
+{
+    const dir_entry *x = a, *y = b;
+    int kx = x->dist_km >= 0, ky = y->dist_km >= 0;
+    if (kx != ky) return ky - kx;
+    if (kx) return (x->dist_km > y->dist_km) - (x->dist_km < y->dist_km);
+    int cx = x->country[0] != 0, cy = y->country[0] != 0;
+    if (cx != cy) return cy - cx;
+    int c = strcmp(x->country, y->country);
+    return c ? c : strcasecmp(x->name, y->name);
+}
+
+/* ---------- KiwiSDR list (rx.linkfanel.net/kiwisdr_com.js) ---------- */
+
+int dir_parse_kiwi(const char *text, dir_entry **out, double my_lat, double my_lon)
+{
+    int cap = 1024, n = 0;
+    dir_entry *v = calloc((size_t)cap, sizeof *v);
+    const char *p = strchr(text, '[');
+    if (!p) { *out = v; return 0; }
+    p++;
+    for (;;) {
+        p = skip_ws(p);
+        if (*p != '{') break;
+        p++;
+        char key[48], val[400];
+        char name[200] = "", loc[200] = "", ant[200] = "", url[300] = "", gps[64] = "";
+        char status[32] = "", offline[16] = "", bands[64] = "";
+        int users = -1, umax = -1, snr = -1;
+        for (;;) {
+            p = skip_ws(p);
+            if (*p == '}') { p++; break; }
+            if (*p != '"') { p = skip_value(p); if (!*p) break; continue; }
+            p = parse_str(p, key, sizeof key);
+            while (*p && *p != ':') p++;
+            if (*p == ':') p++;
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (*p == '"') {
+                p = parse_str(p, val, sizeof val);
+            } else {
+                const char *e = skip_value(p);
+                snprintf(val, sizeof val, "%.*s", (int)(e - p), p);
+                p = e;
+            }
+            if (!strcmp(key, "name")) snprintf(name, sizeof name, "%s", val);
+            else if (!strcmp(key, "loc")) snprintf(loc, sizeof loc, "%s", val);
+            else if (!strcmp(key, "antenna")) snprintf(ant, sizeof ant, "%s", val);
+            else if (!strcmp(key, "url")) snprintf(url, sizeof url, "%s", val);
+            else if (!strcmp(key, "gps")) snprintf(gps, sizeof gps, "%s", val);
+            else if (!strcmp(key, "status")) snprintf(status, sizeof status, "%s", val);
+            else if (!strcmp(key, "offline")) snprintf(offline, sizeof offline, "%s", val);
+            else if (!strcmp(key, "bands")) snprintf(bands, sizeof bands, "%s", val);
+            else if (!strcmp(key, "users")) users = atoi(val);
+            else if (!strcmp(key, "users_max")) umax = atoi(val);
+            else if (!strcmp(key, "snr")) snr = atoi(val);
+        }
+        if (!*p) break;
+
+        if (strcmp(status, "active") != 0 || strcmp(offline, "no") != 0) continue;
+        dir_entry e;
+        memset(&e, 0, sizeof e);
+        e.type = NET_KIWI;
+        if (!split_url(url, e.host, sizeof e.host, &e.port, e.path, sizeof e.path)) continue;
+        snprintf(e.name, sizeof e.name, "%.79s", name);
+        snprintf(e.loc, sizeof e.loc, "%.55s", loc);
+        snprintf(e.ant, sizeof e.ant, "%.55s", ant);
+        clean_text(e.name);
+        clean_text(e.loc);
+        clean_text(e.ant);
+        if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.host);
+        e.users = users;
+        e.users_max = umax;
+        e.snr = snr;
+        double b0 = 0, b1 = 30e6;
+        if (sscanf(bands, "%lf-%lf", &b0, &b1) == 2)
+            snprintf(e.bands, sizeof e.bands, "%g-%g MHZ", b0 / 1e6, b1 / 1e6);
+        if (sscanf(gps, " (%lf, %lf)", &e.lat, &e.lon) == 2 && !(e.lat == 0 && e.lon == 0)) {
+            e.has_pos = 1;
+            snprintf(e.country, sizeof e.country, "%s", country_at(e.lat, e.lon));
+        }
+        e.dist_km = home_dist(my_lat, my_lon, &e);
+        if (n == cap) {
+            cap *= 2;
+            v = realloc(v, (size_t)cap * sizeof *v);
+        }
+        v[n++] = e;
+    }
+    qsort(v, (size_t)n, sizeof *v, cmp_dist);
+    *out = v;
+    return n;
+}
+
+/* ---------- OpenWebRX list (receiverbook.de map page, "var receivers = [...]") ---------- */
+
+int dir_parse_owrx(const char *text, dir_entry **out, double my_lat, double my_lon)
+{
+    int cap = 512, n = 0;
+    dir_entry *v = calloc((size_t)cap, sizeof *v);
+    *out = v;
+    const char *p = strstr(text, "var receivers = ");
+    p = p ? p + 16 : strchr(text, '[');
+    if (!p) return 0;
+    jnode *root = json_parse(p, NULL);
+    if (!root || root->t != J_ARR) { json_free(root); return 0; }
+
+    for (jnode *site = root->child; site; site = site->next) {
+        const char *label = json_str(site, "label", "");
+        jnode *coords = json_get(json_get(site, "location"), "coordinates");
+        jnode *lon = json_at(coords, 0), *lat = json_at(coords, 1);
+        for (jnode *r = json_get(site, "receivers") ? json_get(site, "receivers")->child : NULL; r; r = r->next) {
+            if (strcmp(json_str(r, "type", ""), "OpenWebRX") != 0) continue;
+            dir_entry e;
+            memset(&e, 0, sizeof e);
+            e.type = NET_OWRX;
+            if (!url_split(json_str(r, "url", ""), e.host, sizeof e.host, &e.port, e.path, sizeof e.path, &e.tls))
+                continue;
+            const char *rl = json_str(r, "label", "");
+            snprintf(e.name, sizeof e.name, "%.79s", *rl ? rl : label);
+            snprintf(e.loc, sizeof e.loc, "%.55s", label);
+            snprintf(e.version, sizeof e.version, "%.15s", json_str(r, "version", ""));
+            clean_text(e.name);
+            clean_text(e.loc);
+            if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.host);
+            if (!strcmp(e.loc, e.name)) e.loc[0] = 0;
+            e.users = e.users_max = e.snr = -1;
+            if (lat && lon && lat->t == J_NUM && lon->t == J_NUM) {
+                e.lat = lat->num;
+                e.lon = lon->num;
+                e.has_pos = 1;
+                snprintf(e.country, sizeof e.country, "%s", country_at(e.lat, e.lon));
+            }
+            e.dist_km = home_dist(my_lat, my_lon, &e);
+            if (n == cap) {
+                cap *= 2;
+                v = realloc(v, (size_t)cap * sizeof *v);
+            }
+            v[n++] = e;
+        }
+    }
+    json_free(root);
+    qsort(v, (size_t)n, sizeof *v, cmp_dist);
+    *out = v;
+    return n;
+}
+
+/* ---------- download / cache ---------- */
+
+static void set_msg(directory *d, dir_state s, const char *msg)
+{
+    pthread_mutex_lock(&d->m);
+    d->state = s;
+    snprintf(d->msg, sizeof d->msg, "%s", msg);
+    pthread_mutex_unlock(&d->m);
+}
+
+static void install(directory *d, const char *text)
+{
+    dir_entry *e = NULL;
+    int n = 0;
+    if (d->type == NET_KIWI) n = dir_parse_kiwi(text, &e, d->my_lat, d->my_lon);
+    else n = dir_parse_owrx(text, &e, d->my_lat, d->my_lon);
+    pthread_mutex_lock(&d->m);
+    free(d->e);
+    d->e = e;
+    d->n = n;
+    pthread_mutex_unlock(&d->m);
+}
+
+static const char *cache_name(directory *d) { return d->type == NET_KIWI ? KIWI_CACHE : "owrx_list.json"; }
+
+static void *fetch_thread(void *arg)
+{
+    directory *d = arg;
+    char *body = NULL, err[128];
+    size_t len = 0;
+    d->bytes = 0;
+    int r = -1;
+    if (d->type == NET_KIWI)
+        r = http_get(KIWI_LIST_HOST, 80, KIWI_LIST_PATH, 0, &body, &len, &d->bytes, err, sizeof err);
+    else
+        r = http_get("www.receiverbook.de", 443, "/map?type=openwebrx", 1, &body, &len, &d->bytes, err, sizeof err);
+    if (r == 0 && d->type == NET_OWRX) {
+        /* keep only the receiver array so the cache file stays small */
+        char *s = strstr(body, "var receivers = ");
+        char *e = s ? strstr(s, "];") : NULL;
+        if (!s || !e) {
+            free(body);
+            r = -1;
+            snprintf(err, sizeof err, "receiver list not found on page");
+        } else {
+            s += 16;
+            len = (size_t)(e + 1 - s);
+            memmove(body, s, len);
+            body[len] = 0;
+        }
+    }
+    if (r != 0) {
+        char m[160];
+        snprintf(m, sizeof m, "Download failed: %s", err);
+        pthread_mutex_lock(&d->m);
+        /* keep showing the cached list if we have one */
+        d->state = d->n > 0 ? DIR_READY : DIR_ERROR;
+        snprintf(d->msg, sizeof d->msg, "%s", m);
+        pthread_mutex_unlock(&d->m);
+        return NULL;
+    }
+    FILE *f = fopen(cache_name(d), "wb");
+    if (f) {
+        fwrite(body, 1, len, f);
+        fclose(f);
+    }
+    install(d, body);
+    free(body);
+    d->fetched = time(NULL);
+    char m[64];
+    snprintf(m, sizeof m, "Updated just now");
+    set_msg(d, DIR_READY, m);
+    return NULL;
+}
+
+void dir_init(directory *d, net_type type)
+{
+    memset(d, 0, sizeof *d);
+    d->type = type;
+    pthread_mutex_init(&d->m, NULL);
+}
+
+void dir_resort(directory *d, double my_lat, double my_lon)
+{
+    pthread_mutex_lock(&d->m);
+    d->my_lat = my_lat;
+    d->my_lon = my_lon;
+    for (int i = 0; i < d->n; i++)
+        d->e[i].dist_km = home_dist(my_lat, my_lon, &d->e[i]);
+    qsort(d->e, (size_t)d->n, sizeof *d->e, cmp_dist);
+    pthread_mutex_unlock(&d->m);
+}
+
+void dir_lock(directory *d) { pthread_mutex_lock(&d->m); }
+void dir_unlock(directory *d) { pthread_mutex_unlock(&d->m); }
+
+void dir_load_cache(directory *d)
+{
+    if (d->n > 0 || d->thr_running) return; /* already loaded, or a download will fill it */
+    struct stat sb;
+    if (stat(cache_name(d), &sb) != 0) return;
+    FILE *f = fopen(cache_name(d), "rb");
+    if (!f) return;
+    char *buf = malloc((size_t)sb.st_size + 1);
+    size_t got = fread(buf, 1, (size_t)sb.st_size, f);
+    buf[got] = 0;
+    fclose(f);
+    install(d, buf);
+    free(buf);
+    d->fetched = sb.st_mtime;
+}
+
+void dir_refresh(directory *d, double my_lat, double my_lon, int force, int max_age_s)
+{
+    d->my_lat = my_lat;
+    d->my_lon = my_lon;
+
+    if (d->thr_running) {
+        pthread_mutex_lock(&d->m);
+        int busy = d->state == DIR_LOADING;
+        pthread_mutex_unlock(&d->m);
+        if (busy) return;
+        pthread_join(d->thr, NULL);
+        d->thr_running = 0;
+    }
+
+    /* load cache first so something shows immediately */
+    dir_load_cache(d);
+
+    int age = d->fetched ? (int)(time(NULL) - d->fetched) : -1;
+    if (!force && d->n > 0 && age >= 0 && age < max_age_s) {
+        char m[64];
+        snprintf(m, sizeof m, "List from %d min ago", age / 60);
+        set_msg(d, DIR_READY, m);
+        return;
+    }
+    set_msg(d, DIR_LOADING, "Downloading receiver list...");
+    pthread_create(&d->thr, NULL, fetch_thread, d);
+    d->thr_running = 1;
+}

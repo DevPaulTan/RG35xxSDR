@@ -1,0 +1,7 @@
+# Favourite receivers shown in the START menu.
+# Add them in the app: Browse screen -> highlight a receiver -> press Y.
+# Remove them in the app: START menu -> highlight a favourite -> press L2.
+#
+# You can also edit this file by hand. One receiver per line:
+#   KiwiSDR:   http://xxxx.proxy.kiwisdr.com  My name
+#   OpenWebRX: owrx http://host:8073/  My name      (start the line with "owrx")
