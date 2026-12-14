@@ -10,4 +10,6 @@ unifont.bin              GNU Unifont 15.1.05 glyphs, converted by tools/make_uni
 
 Language models (downloaded into stt/models by the app) come from the
 sherpa-onnx pretrained streaming models on Hugging Face (huggingface.co/csukuangfj);
-Kroko models by Banafo. Each model's license is on its Hugging Face page.
+Kroko models by Banafo (Italian, Portuguese, Dutch, Swedish and Turkish from the
+copies by kouhxp). Indonesian: spacewave. Bulgarian: preslaff. Slovak: neurlang.
+Estonian: TalTechNLP. Korean: k2-fsa. Each model's license is on its Hugging Face page.

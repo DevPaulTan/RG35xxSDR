@@ -1,0 +1,26 @@
+RTL-SDR driver files in this folder
+===================================
+
+These files are NOT part of RG35xx SDR and are NOT covered by its licence.
+They are third-party programs, each under its own licence (rtl_tcp carries one small
+change, described below, under the same GPL).
+
+bin/rtl_tcp, bin/rtl_test, bin/rtl_sdr, bin/rtl_fm, bin/rtl_power, bin/rtl_eeprom,
+bin/rtl_biast, lib/librtlsdr.so.0
+    rtl-sdr-blog fork of librtlsdr / rtl-sdr (osmocom), GNU GPL version 2 or later
+    (full text: COPYING in this folder).
+    Source: https://github.com/rtlsdrblog/rtl-sdr-blog
+    Exact version built: commit 67d4a4ed54e964be128a69c05bf95625a16c52d2, cross-compiled
+    for aarch64 (Linux, glibc). One change, in rtl_tcp only: a "-l" option that sets the
+    USB transfer size (patch: tools/rtl_tcp_buflen.patch in the RG35xx SDR repository,
+    modified 2026-12-14). Everything else is unmodified. The matching source archive, with
+    the patch applied, is attached to each GitHub release of RG35xx SDR as
+    rtl-sdr-blog-67d4a4e-rg35xxsdr-source.tar.gz.
+
+lib/libusb-1.0.so.0
+    libusb 1.0, GNU LGPL version 2.1 or later. Source: https://github.com/libusb/libusb
+    (binary from the Ubuntu 22.04 arm64 package libusb-1.0-0).
+
+How RG35xx SDR uses them: the app starts rtl_tcp as a separate program and talks to it over
+a local network socket (127.0.0.1). The app does not link to or load librtlsdr itself.
+You may replace any of these files with your own build of the same programs.

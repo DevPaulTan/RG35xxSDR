@@ -22,7 +22,20 @@ tools/restore_defaults.sh
 tools/bt_audio_*.sh
 tools/wifi_bt_probe.sh
 tools/atcrec.c
-# large prebuilt third-party libraries (shipped in the release zip)
+# large prebuilt third-party libraries and programs (shipped in the release zip)
 package/**/*.so
 package/**/*.so.*
 package/bt/bluealsa
+package/rtlsdr/bin/
+package/rtlsdr/include/
+package/ssh/dropbearmulti
+package/ssh/sftp-server
+
+# test recordings, internal checklists, originals
+testdata/
+FEATURE_AND_FUNCTION_CHECKLIST.txt
+/Logo.png
+# removed feature (caption translator) - dev tools only
+tools/make_mt_models.py
+tools/mt_test.c
+release/

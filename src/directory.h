@@ -5,7 +5,8 @@
 #include <pthread.h>
 #include <time.h>
 
-typedef enum { NET_KIWI, NET_OWRX } net_type;
+typedef enum { NET_KIWI, NET_OWRX, NET_RTL /* local dongle, not in any list */,
+               NET_SPY /* Airspy SpyServer: raw I/Q over TCP, demodulated here like the dongle */ } net_type;
 
 typedef struct {
     net_type type;
@@ -23,6 +24,9 @@ typedef struct {
     int has_pos;
     double lat, lon, dist_km; /* dist_km = -1 when unknown */
     char bands[40];       /* short human-readable range, e.g. "0-30 MHZ" */
+    char device[16];      /* SpyServer: "AirspyOne", "AirspyHF+", "RTL-SDR" */
+    long long fmin, fmax; /* SpyServer: tuning range in Hz (0 = unknown) */
+    int full_control;     /* SpyServer: the server lets a client move the device itself */
 } dir_entry;
 
 typedef enum { DIR_EMPTY, DIR_LOADING, DIR_READY, DIR_ERROR } dir_state;
@@ -60,5 +64,6 @@ void dir_unlock(directory *d);
 /* Parsers (exposed for testing). Return count. */
 int dir_parse_kiwi(const char *text, dir_entry **out, double my_lat, double my_lon);
 int dir_parse_owrx(const char *text, dir_entry **out, double my_lat, double my_lon);
+int dir_parse_spy(const char *text, dir_entry **out, double my_lat, double my_lon);
 
 #endif

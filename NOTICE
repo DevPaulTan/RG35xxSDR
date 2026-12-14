@@ -1,0 +1,89 @@
+RG35xx SDR
+Copyright (c) 2026 Paul Tan (DevPaul) - https://github.com/DevPaulTan/RG35xxSDR
+Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
+
+This product includes or uses the third-party components below. Each keeps its own
+licence; nothing in LICENSE changes their terms.
+
+-------------------------------------------------------------------------------
+Bundled in the release (separate programs and libraries)
+-------------------------------------------------------------------------------
+
+RTL-SDR driver: rtl-sdr-blog fork of librtlsdr / rtl-sdr (osmocom)
+  Files:   rtlsdr/bin/*, rtlsdr/lib/librtlsdr.so.0
+  Licence: GNU GPL version 2 or later (rtlsdr/COPYING)
+  Source:  https://github.com/rtlsdrblog/rtl-sdr-blog (commit 67d4a4e, see rtlsdr/SOURCE.txt)
+  Change:  rtl_tcp has one added option, "-l" (USB transfer size), modified 2026-12-14;
+           the patch is tools/rtl_tcp_buflen.patch and is GPL-2.0-or-later like rtl_tcp.
+           Everything else is unmodified. The complete source with the patch applied is
+           attached to every GitHub release (rtl-sdr-blog-67d4a4e-rg35xxsdr-source.tar.gz).
+  The app runs rtl_tcp as a separate program and talks to it over a local socket.
+  It does not link to or load librtlsdr.
+
+libusb 1.0
+  File:    rtlsdr/lib/libusb-1.0.so.0
+  Licence: GNU LGPL version 2.1 or later (rtlsdr/COPYING.LGPL-2.1)
+  Source:  https://github.com/libusb/libusb
+
+sherpa-onnx (k2-fsa)                     Apache License 2.0
+  https://github.com/k2-fsa/sherpa-onnx  (stt/libsherpa-onnx-c-api.so)
+ONNX Runtime (Microsoft)                 MIT License
+  https://github.com/microsoft/onnxruntime  (stt/libonnxruntime.so)
+GNU Unifont 15.1.05 glyphs               SIL Open Font License 1.1 / GPL-2.0+ with font exception
+  https://unifoundry.com/unifont/  (stt/unifont.bin, converted by tools/make_unifont.py)
+Dropbear SSH                             MIT-style licence
+  https://matt.ucc.asn.au/dropbear/dropbear.html  (ssh/dropbearmulti)
+OpenSSH sftp-server                      BSD licence
+  https://www.openssh.com/  (ssh/sftp-server)
+PulseAudio Bluetooth modules, BlueZ library, SBC, GStreamer, elfutils, libunwind
+  Files and licence texts in pulse-bt/ and pulse-bt/licenses/ (LGPL-2.1+ / GPL-2.0+ / MIT)
+
+-------------------------------------------------------------------------------
+Included in the source code
+-------------------------------------------------------------------------------
+
+stb_image (Sean Barrett)                 MIT License / public domain   src/stb_image.h
+QR Code generator library (Project Nayuki)  MIT License                src/qrcodegen.c, src/qrcodegen.h
+
+-------------------------------------------------------------------------------
+Data
+-------------------------------------------------------------------------------
+
+countries.bin  made from Natural Earth admin-0 countries (public domain)
+               https://www.naturalearthdata.com/
+tzmap.bin      made from timezone-boundary-builder (data: ODbL 1.0, (c) OpenStreetMap contributors)
+               https://github.com/evansiroky/timezone-boundary-builder
+               The tzmap.bin grid is a Derivative Database under the ODbL; it is
+               available under the ODbL 1.0: https://opendatacommons.org/licenses/odbl/1-0/
+
+-------------------------------------------------------------------------------
+Downloaded by the app at runtime (not shipped)
+-------------------------------------------------------------------------------
+
+Speech-to-text language models, from Hugging Face, each under the licence on its page:
+  - Kroko community models by Banafo (English "best", French, German, Spanish, and the
+    Italian / Portuguese / Dutch / Swedish / Turkish copies by kouhxp): CC-BY-SA
+    https://huggingface.co/Banafo/Kroko-ASR
+  - sherpa-onnx streaming zipformer models (k2-fsa, csukuangfj): Apache License 2.0
+  - Russian: Vosk small streaming model (Alpha Cephei), converted by csukuangfj: Apache License 2.0
+  - Indonesian (spacewave), Bulgarian (preslaff), Slovak (neurlang), Estonian (TalTechNLP),
+    Korean (k2-fsa): see each model's Hugging Face page
+
+Online services the app talks to (no affiliation with any of them):
+  - KiwiSDR receivers and the receiver list at rx.linkfanel.net
+  - OpenWebRX receivers and the list at receiverbook.de
+  - Airspy SpyServer receivers and the list at airspy.com
+  - ip-api.com (approximate location for distances and the clock; free, non-commercial tier)
+  - Song recognition: a Shazam-compatible lookup. The fingerprint code is the app's own,
+    written from the format description published by the SongRec project (marin-m).
+    Only the fingerprint is sent, never audio.
+  - NTP time servers (time.google.com, time.cloudflare.com, pool.ntp.org)
+
+-------------------------------------------------------------------------------
+Trademarks
+-------------------------------------------------------------------------------
+
+Anbernic and RG35XX are trademarks of their owner. KiwiSDR, OpenWebRX, Airspy / SpyServer,
+RTL-SDR Blog, Shazam and Spotify are trademarks of their respective owners. RG35xx SDR is an
+independent project, not affiliated with or endorsed by any of them. "For Anbernic RG35XX"
+only describes which devices it runs on.

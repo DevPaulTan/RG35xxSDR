@@ -4,7 +4,7 @@
  * each frame is turned into frequencies (FFT), the steady background noise is
  * learned per frequency, and frequencies that are mostly noise are turned down.
  * Voices, music and CW tones rise above the learned noise and are kept.
- * Works on any receiver and mode; adds about 20 ms of delay. */
+ * Works on any receiver and mode (voice, AM music, CW); adds about 40 ms of delay. */
 #ifndef NR_H
 #define NR_H
 

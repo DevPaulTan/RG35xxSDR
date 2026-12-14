@@ -94,16 +94,17 @@ static void send_tune_locked(kiwi *k)
     double f = k->freq_khz;
     int lo = k->lo, hi = k->hi;
     /* CW: the carrier at the dial is heard at the pitch = centre of the passband
-     * the caller gives (e.g. 250..750 -> 500 Hz). Current KiwiSDR firmware wants
-     * the carrier frequency and a passband centred on 0 (its default cw is
-     * -400..400) and shifts the audio up by the 500 Hz pitch itself; older
-     * firmware is plain USB, so the dial is moved down by the pitch instead. */
+     * the caller gives (e.g. 250..750 -> 500 Hz). Sent as plain USB with the dial
+     * moved down by the pitch: KiwiSDR's own "cw" mode differs between firmware and
+     * server settings (some shift the audio up by the pitch, some don't - HL5NTR
+     * 1.902 doesn't, and a centred passband there left only a rumble under 250 Hz,
+     * i.e. silence), while USB is the same on every KiwiSDR. */
+    const char *mod = k->mode;
     if (strcmp(k->mode, "cw") == 0) {
-        int pitch = (lo + hi) / 2;
-        if (k->cw_centered) { lo -= pitch; hi -= pitch; }
-        else f -= pitch / 1000.0;
+        f -= (lo + hi) / 2 / 1000.0;
+        mod = "usb";
     }
-    snprintf(cmd, sizeof cmd, "SET mod=%s low_cut=%d high_cut=%d freq=%.3f", k->mode, lo, hi, f);
+    snprintf(cmd, sizeof cmd, "SET mod=%s low_cut=%d high_cut=%d freq=%.3f", mod, lo, hi, f);
     ws_send_text(k->snd, cmd);
 }
 
@@ -506,6 +507,7 @@ void kiwi_set_wf(kiwi *k, int zoom, double center_khz)
     pthread_mutex_lock(&k->lock);
     k->zoom = zoom;
     k->wf_center = center_khz;
+    if (getenv("SDR_ATS_DEBUG")) fprintf(stderr, "[kiwi] waterfall zoom %d centre %.3f%s\n", zoom, center_khz, k->wf_ready ? "" : " (not ready)");
     if (k->wf_ready) send_wf_locked(k);
     pthread_mutex_unlock(&k->lock);
 }

@@ -14,8 +14,8 @@ press is still written to log.txt as "joy button N down"). Mapping lives in
 | D-pad Right   | HAT 2     | `A_RIGHT`      | Tune up (hold = fast); with ATS on: next station |
 | A             | BTN 0     | `A_A`          | Filter width |
 | B             | BTN 1     | `A_B`          | Mode: AM, SAM, LSB, USB, CW, NFM (+ WFM on OpenWebRX) |
-| X             | BTN 3     | `A_X`          | Captions (speech to text) on/off - languages in Menu > Settings > Speech to text (squelch is Select + Left/Right only) |
-| Y             | BTN 2     | `A_Y`          | Auto mode on/off: band changes also set mode and filter |
+| X             | BTN 3     | `A_X`          | Captions (speech to text) on/off - language in Menu > Settings > Speech to text (squelch is Select + Left/Right only) |
+| Y             | BTN 2     | `A_Y`          | Auto mode on/off: band changes (and turning it on, and tuning with Left/Right from one band into another, e.g. AIRBAND -> FM RADIO; not on OpenWebRX, whose band is its profile) also set mode, filter and tuning step (FM 100k, MW 9k / 10k in the Americas, SW 5k, SSB 1k, CW 100 Hz, NFM 12.5k, marine/airband 25k); a slightly-off AM/FM/NFM frequency is nudged onto its channel. Auto off: the step never changes. Shown as a green AMS box under the mode while on; it flashes (solid / outline, 2 s) each time Auto changes the mode or step (STR now sits at the top right, right of the Bluetooth battery) |
 | L1            | BTN 4     | `A_L1`         | Previous band |
 | R1            | BTN 5     | `A_R1`         | Next band |
 | L2            | BTN 9     | `A_L2`         | Waterfall zoom out |
@@ -27,7 +27,7 @@ press is still written to log.txt as "joy button N down"). Mapping lives in
 | Volume +      | BTN 14    | `A_VOLUP`      | App volume up (every screen, hold to repeat, works while locked) |
 | Power         | system    |                | Not used by the app |
 | Select + Menu | BTN 6+8   |                | Lock / unlock buttons |
-| Select + B    | BTN 6+1   |                | Screen off (radio keeps playing); any button turns it on |
+| Select + B    | BTN 6+1   |                | Screen off (radio keeps playing); any button except volume and L1/R1/L2/R2 turns it on |
 | Select + Start| BTN 6+7   |                | Exit app |
 | Select + Left / Right | BTN 6+HAT |          | Squelch level down / up (hold repeats) |
 | Select + Up / Down    | BTN 6+HAT |          | Noise filter level up / down (hold repeats) |
@@ -37,6 +37,7 @@ press is still written to log.txt as "joy button N down"). Mapping lives in
 | Select + Y    | BTN 6+2   |                | Sleep timer: Off -> 30 -> 60 -> 120 min -> Off. The radio exits when it runs out; a stopwatch + minutes left show next to the lock icon. Off at every start |
 | Select + L2   | BTN 6+L2  |                | World clock on/off: wireframe world map (day/night, 15-degree grid) with your position and the receiver's as dots, both local times, time difference and distance - shown in place of spectrum + waterfall |
 | X + Y         | BTN 3+2   |                | Save current receiver to favourites |
+| Up + X + Y    | Up+3+2    |                | Save current station (frequency, mode, filter + receiver) to favourites, in any order |
 | A + B         | BTN 0+1   |                | Morse decoder on/off |
 | Y + B         | BTN 2+1   |                | SSTV picture decoder on/off |
 | Start + X     | BTN 7+3   |                | FM stereo / mono (WFM on OpenWebRX+ receivers) |
@@ -44,6 +45,16 @@ press is still written to log.txt as "joy button N down"). Mapping lives in
 X, Y, A, B, Select and (on the radio screen) Start act when released, so
 starting a combination doesn't also trigger them (Select + a direction never
 toggles mute; Start + X never opens the menu).
+
+**Captions.** X turns captions on. Menu > Settings > Speech to text:
+
+| Item | What it does |
+|---|---|
+| Captions | ON / OFF (same as X) |
+| Caption size | NORMAL / BIG (same as Select + X) |
+| Live Caption  > | The language spoken on the radio. A downloads it or uses it, L2 twice deletes it. English: "fast" shows words almost at once (about 60% right), "best" is about 85% right but 1-2 s late |
+
+Korean is the least accurate caption language.
 
 **FM stereo (STR).** Only on OpenWebRX+ receivers (version 1.2.129 or newer)
 that offer the BCFM decoder, in WFM. The app then always receives stereo and
@@ -61,17 +72,45 @@ the next station up, stays as long as it is heard, and moves on after 3 s of
 silence (a closed squelch counts as silence, so the squelch level also sets how
 strong a station must be to keep ATS there). Left / Right jump to the previous /
 next station. The waterfall stays still while scanning; L1/R1 and L2/R2 still
-change band / zoom and ATS then scans the new view. Station markers (small
-triangles) above the spectrum mark the stations found, coloured by strength above
-the noise: grey = weak, orange = medium, green = strong. The station tuned gets a bigger marker. Where the dial goes
+change band / zoom and ATS then scans the new view (old markers vanish at once on
+a zoom / band change; new ones appear after 5 waterfall lines, about 0.5 s; when
+the view only slides sideways the markers slide with it). Station markers (small
+funnels, like a letter Y) above the spectrum mark the stations found, in the S-meter's colours:
+grey = weak (under S4, or less than 20 dB above the noise), green = medium, yellow = about S9, orange = strong, red = very strong
+(on the S-meter's scale, matched to the reading of the station you are on). Each sits
+where the needle lands on that station; in USB / LSB, where the needle goes to the edge,
+it sits on the middle of the voice until tuned. The station tuned gets a bigger marker that the needle's triangle sits in. Where the dial goes
 depends on the mode: AM on the carrier (snapped to the 9/10 kHz MW, 5 kHz SW and
 8.33 kHz airband channels), CW on the carrier, NFM/WFM on the middle, USB/LSB on
-the edge of the voice. Each mode needs the waterfall zoomed in enough to tell
-stations apart (AM 5 kHz, NFM 6 kHz, WFM 30 kHz, SSB 0.5 kHz, CW 0.25 kHz per
-waterfall point); otherwise ATS pauses and asks to zoom in (R2). Badge under the
+the edge of the voice. Markers show at every zoom. OpenWebRX, the dongle and
+SpyServer: ATS reads the receiver's own FFT bins (often far finer than the screen,
+e.g. 0.6 kHz on a 10 MHz airband view), so markers are exact even zoomed out.
+When the data is too coarse to place a station exactly (coarser than AM 2 kHz,
+NFM 6 kHz, WFM 30 kHz, SSB 0.5 kHz, CW 0.25 kHz per point - mostly a KiwiSDR
+zoomed out) the markers have thin lines: the signal is roughly there and may be several
+stations. On a KiwiSDR, landing on one takes a closer look ("FINDING THE STATION",
+about half a second, the waterfall pauses): the zoomed-in waterfall around it is
+fetched without changing the screen's zoom, and the dial moves onto the strongest
+station under the marker. Elsewhere it tunes to the rough spot (toast says ROUGH)
+and R2 zooms in to fine tune. Measured (2026-12-11): KiwiSDR fully zoomed out
+22/23 landings on the station; fake 10 MHz airband / MW OpenWebRX 100% (was 58%).
+Dev aids: SDR_ATS_VERIFY=1 checks every KiwiSDR landing with 0.23 kHz bins,
+SDR_ATS_PIXELS=1 searches the screen pixels only (the old way). Badge under the
 mode: grey outline = off, blinking orange = searching, blinking green = just
-landed on a station (checking it for 2 s), solid green = on a station, blinking orange outline = paused (zoom in / no stations / no waterfall). Off at every
+landed on a station (checking it for 2 s), solid green = on a station, blinking orange outline = paused (no stations / no waterfall). Off at every
 start. Dev aid: SDR_ATS_DEBUG=1 logs every hop with the list found.
+
+ATS never wraps back to the first marker: past the last station in view it goes on
+in the same direction (Right = up, Left = down; the hands-off scan follows the
+direction pressed last, up when ATS is switched on). The waterfall view moves on to
+the next stretch of frequencies; a KiwiSDR skips to the next band after three empty
+views in a row; the dongle goes to its next band page; OpenWebRX goes to the
+receiver's next band, once per press (not while holding the button, 12 s apart).
+The hands-off scan never switches an OpenWebRX band, because it is shared with the
+other listeners. With Auto (AMS) on, crossing into another band also sets its mode and
+step. At the end of the range Left / Right stay on the station ("no more stations
+above"), the hands-off scan turns round. While it is searching, the opposite direction
+goes back to the station it left and searches the other way.
 
 **Song recognition (Select + R2).** A page in place of the spectrum and
 waterfall (the frequency header stays). **X** listens to the radio for 12 s
@@ -115,8 +154,9 @@ step.
 
 **Squelch (SQL).** Works in AM, LSB, USB and NFM; in other modes the level is
 kept but greyed out. Off (SQL 0) at start. The signal must beat this level (dBm)
-to open the audio: SQL 1 -115, 2 -110, 3 -105, 4 -100, 5 -95, 6 -90, 7 -85,
-8 -80, 9 -75, 10 -70, 11 -65, 12 -60, 13 -55, 14 -50, 15 -45. Shown top right:
+to open the audio. Levels 1 to 15 are spread evenly between a lowest and a highest
+value set in Menu > Settings > Squelch parameters (normally -127 and -50 dBm, 5.5 dB
+apart). Shown top right:
 grey = off / not used in this mode, green = open, orange = closed.
 
 **Noise filter (NR).** Turns down the steady background hiss and static
@@ -141,16 +181,26 @@ interference that is louder than the station.
 work. A red padlock shows next to the frequency and LOCK in the bottom bar.
 
 **Screen off.** Select + B switches the backlight off and stops drawing; the
-radio keeps playing. Any button turns the screen back on; that press does
-nothing else (volume buttons also change the volume), and no button acts until
-all are released. Works while locked too: the lock stays on. The backlight is
+radio keeps playing. Any button except volume and L1/R1/L2/R2 turns the screen
+back on; that press does nothing else, and no button acts until all are
+released. Volume buttons only change the volume and leave the screen dark
+(locked or not). L1/R1/L2/R2 do nothing while the screen is off. Works while locked too: the lock stays on. The backlight is
 switched back on when the app exits. log.txt lists which backlight control
 worked ("screen: ..." lines).
 
-**Morse decoder.** Keeps your frequency and switches to CW with the 500 Hz
-filter; turning it off restores the previous mode and filter. Tone and speed
+**Morse decoder.** Switches to CW with the 500 Hz filter and a 100 Hz step. The
+loudest Morse tone of the last 3 seconds (heard in USB, LSB or CW) is tuned onto
+the 500 Hz pitch, so the station you were hearing stays audible instead of
+falling outside the narrow filter. Changing to CW with B does the same. Turning
+the decoder off restores the previous mode, filter and step, still on that
+station (at a 500 Hz tone in USB / LSB). Tone and speed
 are found automatically, and so is the sender's spacing between letters and
-words. Decoded text replaces the spectrum; the waterfall stays.
+words. Decoded text appears where the live captions do: over the lower half of
+the waterfall in the caption font, size, line spacing and colour (up to 4 lines),
+with a thin line on top showing tone, speed, SNR, a key lamp and tuning hints
+(also on top in LARGE). The spectrum stays visible. Text size LARGE
+(decoder settings) works like big captions: the whole waterfall becomes the text
+screen. If captions are on as well, the Morse text moves up so both are visible.
 
 Tune so the CW trace sits on the red dial line (use step 10 or 100 Hz). A
 correctly tuned signal is heard at a 500 Hz tone. If the signal is off to one
@@ -205,7 +255,10 @@ the KiwiSDR list, the OpenWebRX list and Controls help.
 - **B** goes back one level: a page goes to the main menu, on the line that
   opened it; B in the main menu returns to the radio.
 - Connecting to a receiver from a list or from Favourites also remembers that
-  page. Resume, Reconnect and B in the main menu go back to the main menu.
+  page. Resume and B in the main menu go back to the main menu.
+- Receiver rows (dongle, KiwiSDR, OpenWebRX, SpyServer): Left = OFF, Right = ON.
+  A dropped connection shows OFF (red); Right connects it again. Pressing A on
+  the receiver that is already playing does not reconnect it.
 
 Up/Down move, A selects.
 
@@ -218,6 +271,8 @@ one level (Wi-Fi / Bluetooth -> Settings -> menu). Settings are saved.
 |---|---|
 | Clock format | 12-HOUR / 24-HOUR. The clock (bottom right) shows seconds, e.g. `FRI 13 NOV  8:41:05 PM` |
 | Set device clock from internet | ON: at every start the app sets the RG35XX's own clock (stuck in 2022) to internet time (NTP; falls back to the location lookup's time). Kept after exit; with no clock battery it resets at power-off |
+| Squelch parameters  > | Lowest (SQL 1, down to -145 dBm) and Highest (SQL 15, up to -10 dBm): Left/Right change them by 1 dB, hold for faster. Shows the signal right now and all 15 levels. A on Reset goes back to -127 / -50 |
+| Speech to text  > | Captions and main language (see Captions above) |
 | Wi-Fi  > | Page below; shows the network in use |
 | Bluetooth  > | Page below; shows the device the radio sound goes to |
 
@@ -258,10 +313,25 @@ app runs). The first time, the app adds one permission file to the OS card:
 so it can't be removed by accident - delete that file by hand to undo). Logs:
 `log.txt` (`[netctl]` lines) and `bt/bluealsa.log`.
 
-**Favourites** page: each receiver shows its country on the right (yellow),
-taken from the KiwiSDR / OpenWebRX lists saved on the card. A favourite whose
-list hasn't been opened in Browse yet shows no country until it has. A connects, L2 removes the highlighted favourite,
-L2 + R2 clears all favourites (asks first: press L2 + R2 again within 4 s).
+**Main menu categories**: FAVOURITES, LOCAL and ONLINE. All three start
+collapsed; A on a heading opens or shuts it, and that is remembered.
+
+**FAVOURITES** has two sections, STATIONS and RECEIVERS, also collapsed at
+first and remembered.
+- STATIONS: a frequency + mode + filter on one receiver (any receiver, the
+  local RTL-SDR too), saved with Up + X + Y on the radio screen, in any
+  order (the step / ATS jump Left makes on the way is undone, on the dongle
+  the PPM change from X + Left too; with ATS on, ATS stays on the saved
+  station). A tunes to it, connecting to its receiver first
+  if another one is playing. An OpenWebRX station only tunes if that receiver
+  is on the station's band now (the app never switches a shared band: L1/R1).
+  Saved in `stations.txt`.
+- RECEIVERS: saved with X + Y (or Y in Browse). A connects.
+Each line shows the country on the right (yellow), taken from the KiwiSDR /
+OpenWebRX lists saved on the card. X cycles the sort (date added, name,
+country, distance, type, frequency) for both sections. L2 removes the
+highlighted line, L2 + R2 clears the section the cursor is in (asks first:
+press L2 + R2 again within 4 s).
 
 ## Morse decoder settings (Start, while the decoder is on)
 

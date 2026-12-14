@@ -4,6 +4,7 @@
 #include "textutil.h"
 #include "ws.h"
 #include "mono.h"
+#include "atsfine.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -45,6 +46,8 @@ struct owrx {
 
     /* server config */
     owrx_info info;
+    char raw_start_mod[32]; /* the server's own start_mod name (config updates leave it out when unchanged) */
+    char raw_sdr_id[64];    /* likewise the SDR the current band is on */
     int fft_size;
     int fft_adpcm, audio_adpcm;
     char profile_ids[MAX_PROFILES][96];
@@ -150,16 +153,27 @@ static void handle_config(owrx *o, jnode *v)
     if ((n = json_get(v, "fft_compression"))) o->fft_adpcm = n->str && !strcmp(n->str, "adpcm");
     if ((n = json_get(v, "audio_compression"))) o->audio_adpcm = n->str && !strcmp(n->str, "adpcm");
     if ((n = json_get(v, "samp_rate"))) o->info.samp_rate = n->num;
-    if ((n = json_get(v, "profile_id")) && n->str) {
-        const char *sdr = json_str(v, "sdr_id", "");
-        snprintf(o->info.profile_id, sizeof o->info.profile_id, "%s|%s", sdr, n->str);
-    }
+    /* (sdr_id too is only sent when it changed: a band on the same SDR comes without it) */
+    if ((n = json_get(v, "sdr_id")) && n->str) snprintf(o->raw_sdr_id, sizeof o->raw_sdr_id, "%s", n->str);
+    if ((n = json_get(v, "profile_id")) && n->str)
+        snprintf(o->info.profile_id, sizeof o->info.profile_id, "%s|%s", o->raw_sdr_id, n->str);
+    /* After a band switch OpenWebRX sends only the settings that CHANGED: a band with the
+     * same start mode (or start frequency) as the last one comes without it. Missing
+     * values are carried over instead of falling back to AM / the band centre (seen:
+     * wrong mode with Auto on after picking a band on one receiver). */
+    if ((n = json_get(v, "start_mod")) && n->str) snprintf(o->raw_start_mod, sizeof o->raw_start_mod, "%s", n->str);
     if ((n = json_get(v, "center_freq"))) {
+        double prev_start = o->info.start_hz;
         o->info.center_hz = n->num;
-        double sf = json_num(v, "start_freq", 0);
-        if (sf <= 0) sf = o->info.center_hz + json_num(v, "start_offset_freq", 0);
+        double half = o->info.samp_rate / 2, sf = json_num(v, "start_freq", 0);
+        if (sf <= 0 && json_get(v, "start_offset_freq")) sf = o->info.center_hz + json_num(v, "start_offset_freq", 0);
+        if (sf <= 0 && prev_start > 0 && (half <= 0 || fabs(prev_start - o->info.center_hz) <= half)) sf = prev_start;
+        if (sf <= 0) sf = o->info.center_hz;
         o->info.start_hz = sf;
-        map_mode(o, json_str(v, "start_mod", "am"), o->info.start_mod, sizeof o->info.start_mod);
+        map_mode(o, o->raw_start_mod[0] ? o->raw_start_mod : "am", o->info.start_mod, sizeof o->info.start_mod);
+        fprintf(stderr, "owrx: band centre %.0f Hz, start %.0f Hz, start mode %s (%s)%s\n", o->info.center_hz, sf,
+                o->info.start_mod, o->raw_start_mod[0] ? o->raw_start_mod : "none sent",
+                json_get(v, "start_mod") ? "" : " - kept from the last band");
         o->info.gen++;
         /* Follow the server's suggestion until the UI tunes us; (re)start the demodulator. */
         o->freq_khz = sf / 1000.0;
@@ -316,6 +330,7 @@ static void handle_fft(owrx *o, const uint8_t *p, size_t n)
             out[x] = m;
         }
         if (o->cb.on_wf) o->cb.on_wf(o->cb.user, out, nb, start / 1000.0, span / 1000.0);
+        ats_fine_feed(db + w0, wn, start / 1000.0, span / 1000.0, 0); /* ATS: every bin of the view */
     }
     free(db);
     free(tmp);
@@ -522,6 +537,8 @@ void owrx_start(owrx *o, const char *host, int port, const char *base_path, int 
     int gen = o->info.gen;
     memset(&o->info, 0, sizeof o->info);
     o->info.gen = gen;
+    o->raw_start_mod[0] = 0;
+    o->raw_sdr_id[0] = 0;
     o->state = KIWI_IDLE;
     set_status(o, KIWI_CONNECTING, "Connecting to %s", host);
     pthread_create(&o->thr, NULL, conn_main, o);

@@ -620,6 +620,41 @@ static const char *bt_reason(const char *err)
 
 #define SDR_PULSE_SERVER "unix:/tmp/sdr-pulse/native"
 
+/* Firmwares without PulseAudio (RG35XX H: only the client libraries) use a bundled copy
+ * (Ubuntu 22.04's, as the Spotify app has): the app's own pulse/ folder, else Spotify's.
+ * Returns the bundle folder, or NULL when the system's /usr/bin/pulseaudio is used. */
+static const char *pulse_own_dir(void)
+{
+    static char d[600];
+    if (access("/usr/bin/pulseaudio", X_OK) == 0) return NULL;
+    const char *cand[] = { "%s/pulse", "%s/../Spotify/pulse" };
+    for (int i = 0; i < 2; i++) {
+        char p[700];
+        snprintf(d, sizeof d, cand[i], appdir);
+        snprintf(p, sizeof p, "%s/bin/pulseaudio", d);
+        if (access(p, F_OK) == 0) {
+            chmod(p, 0755);
+            snprintf(p, sizeof p, "%s/bin/pactl", d);
+            chmod(p, 0755);
+            snprintf(p, sizeof p, "%s/pactl", d);
+            chmod(p, 0755);
+            return d;
+        }
+    }
+    return NULL;
+}
+
+/* pactl: the system's, or the bundle's wrapper script (sets its library path) */
+static char *pactl_exe(void)
+{
+    static char p[700];
+    if (access("/usr/bin/pactl", X_OK) == 0) return "pactl";
+    const char *d = pulse_own_dir();
+    if (!d) return "pactl";
+    snprintf(p, sizeof p, "%s/pactl", d);
+    return p;
+}
+
 static void bt_sink_name(const char *mac, char *out, size_t n)
 {
     snprintf(out, n, "bluez_sink.%s.a2dp_sink", mac);
@@ -654,7 +689,7 @@ static long hp_ms_since(const struct timespec *t)
 static int hp_read(const char *sink)
 {
     char out[1024];
-    if (RUN(out, 5, "pactl", "-s", SDR_PULSE_SERVER, "get-sink-volume", (char *)sink) != 0) return -1;
+    if (RUN(out, 5, pactl_exe(), "-s", SDR_PULSE_SERVER, "get-sink-volume", (char *)sink) != 0) return -1;
     char *pc = strchr(out, '%'); /* "Volume: front-left: 45875 /  70% / ..." */
     if (!pc) return -1;
     char *s = pc;
@@ -710,7 +745,7 @@ static void *hp_watch_thread(void *u)
         hp_check();
         int fd[2];
         if (pipe(fd)) { sleep(2); continue; }
-        char *argv[] = { "pactl", "-s", SDR_PULSE_SERVER, "subscribe", NULL };
+        char *argv[] = { pactl_exe(), "-s", SDR_PULSE_SERVER, "subscribe", NULL };
         pid_t pid = spawn(argv, fd[1], NULL, 0);
         close(fd[1]);
         if (pid < 0) { close(fd[0]); sleep(2); continue; }
@@ -743,7 +778,7 @@ static void *hp_set_thread(void *u)
         if (!sink[0]) continue;
         char pct[16], out[512];
         snprintf(pct, sizeof pct, "%d%%", v);
-        RUN(out, 5, "pactl", "-s", SDR_PULSE_SERVER, "set-sink-volume", sink, pct);
+        RUN(out, 5, pactl_exe(), "-s", SDR_PULSE_SERVER, "set-sink-volume", sink, pct);
     }
     return NULL;
 }
@@ -808,7 +843,7 @@ static void bt_volume_max(const char *mac)
     clock_gettime(CLOCK_MONOTONIC, &hp_set_ts);
     pthread_mutex_unlock(&hp_m);
     snprintf(pct, sizeof pct, "%d%%", v);
-    RUN(out, 5, "pactl", "-s", SDR_PULSE_SERVER, "set-sink-volume", sink, pct);
+    RUN(out, 5, pactl_exe(), "-s", SDR_PULSE_SERVER, "set-sink-volume", sink, pct);
     logf_("bt volume %s set to %d%% (app volume) %s", sink, v, out[0] ? out : "OK");
 }
 
@@ -864,7 +899,7 @@ static int bt_sink_exists(const char *mac)
 {
     char sink[64], out[4096];
     bt_sink_name(mac, sink, sizeof sink);
-    RUN(out, 5, "pactl", "-s", SDR_PULSE_SERVER, "list", "short", "sinks");
+    RUN(out, 5, pactl_exe(), "-s", SDR_PULSE_SERVER, "list", "short", "sinks");
     return strstr(out, sink) != NULL;
 }
 
@@ -1138,13 +1173,19 @@ static int pulse_start(void)
         set_msg("Bluetooth audio files missing (pulse-bt folder) - sound stays on the speaker");
         return 0;
     }
-    char exe[64] = "/usr/bin/pulseaudio";
-    if (access(exe, X_OK) != 0) { set_msg("PulseAudio is missing - sound stays on the speaker"); return 0; }
+    char exe[700] = "/usr/bin/pulseaudio";
+    const char *own = pulse_own_dir(); /* no system PulseAudio (RG35XX H): the bundled one */
+    if (own) snprintf(exe, sizeof exe, "%s/bin/pulseaudio", own);
+    else if (access(exe, X_OK) != 0) {
+        set_msg("PulseAudio is missing (no pulse folder) - sound stays on the speaker");
+        return 0;
+    }
+    if (own) logf_("no system PulseAudio: using the bundled one in %s", own);
     set_busy("Starting Bluetooth audio...");
     mkdir("/tmp/sdr-home", 0700);
     mkdir(PULSE_DIR, 0700);
     unlink(PULSE_SOCK);
-    char pa[600], logopt[700], dl[1400], sysmod[600] = "", ldp[640];
+    char pa[600], logopt[700], dl[1400], sysmod[700] = "", ldp[2200];
     snprintf(pa, sizeof pa, "%s/sdr.pa", PULSE_DIR);
     FILE *f = fopen(pa, "w");
     if (!f) return 0;
@@ -1153,16 +1194,20 @@ static int pulse_start(void)
                "load-module module-native-protocol-unix auth-anonymous=1 socket=" PULSE_SOCK "\n"
                "load-module module-always-sink\n");
     fclose(f);
-    glob_t g;
-    if (glob("/usr/lib/pulse-*/modules/module-alsa-sink.so", 0, NULL, &g) == 0) {
-        if (g.gl_pathc) snprintf(sysmod, sizeof sysmod, "%s", g.gl_pathv[0]);
-        globfree(&g);
+    if (own) snprintf(sysmod, sizeof sysmod, "%s/modules", own);
+    else {
+        glob_t g;
+        if (glob("/usr/lib/pulse-*/modules/module-alsa-sink.so", 0, NULL, &g) == 0) {
+            if (g.gl_pathc) snprintf(sysmod, sizeof sysmod, "%s", g.gl_pathv[0]);
+            globfree(&g);
+        }
+        char *sl = strrchr(sysmod, '/');
+        if (sl) *sl = 0;
     }
-    char *sl = strrchr(sysmod, '/');
-    if (sl) *sl = 0;
     snprintf(logopt, sizeof logopt, "--log-target=file:%s/pulse.log", appdir);
     snprintf(dl, sizeof dl, "--dl-search-path=%s/pulse-bt:%s", appdir, sysmod);
-    snprintf(ldp, sizeof ldp, "%s/pulse-bt", appdir);
+    if (own) snprintf(ldp, sizeof ldp, "%s/lib:%s/modules:%s/pulse-bt", own, own, appdir);
+    else snprintf(ldp, sizeof ldp, "%s/pulse-bt", appdir);
     static const char *extra[] = { "HOME=/tmp/sdr-home", "XDG_RUNTIME_DIR=" PULSE_DIR,
                                    /* GStreamer is only for LDAC / aptX: skip its slow plugin scan */
                                    "GST_PLUGIN_SYSTEM_PATH_1_0=/tmp/sdr-home/none", "GST_PLUGIN_PATH_1_0=/tmp/sdr-home/none",

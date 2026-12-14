@@ -46,19 +46,22 @@ extern char **environ;
  * (2026-11). Kroko models (Banafo) are the most accurate small streaming
  * models for their languages; the int8 ones are the fastest. */
 static stt_lang langs[] = {
-    { "English", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
+    { "English (best, 85%)", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
       "csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
       { { "encoder.onnx", 70092599, "d4881c57449d581e0770fd53fa66c2fdc6cd167d92ece7c715e603defc96d9d4" },
         { "decoder.onnx", 617488, "455ba38466fce8d5a57e7db68a323b684079ca4d9e1dd93a740d9b2429aae3b1" },
         { "joiner.onnx", 336817, "d406f616736350e2a7df3e39398b78eb2fc1a2ca6973a19d3853fa3227e25b52" },
         { "tokens.txt", 6310, NULL } }, 0, 0 },
-    { "English (fastest)", "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
-      "csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
-      { { "encoder-epoch-99-avg-1.int8.onnx", 42845182, "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3" },
-        { "decoder-epoch-99-avg-1.onnx", 2092272, "45a7f940ecfb53d89fa270ad11b88b961e53a317203eb24b1c8e95ed208b0f30" },
-        { "joiner-epoch-99-avg-1.int8.onnx", 259572, "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e" },
+    /* 2026-12-14: two general English models + the ATC ones. The 20M (2023-02-17)
+     * was removed (entry in build\src_before_two_english); its files stay on the card.
+     * % = words right on a news talk test (2026-12-13). */
+    { "English (fast, 60%)", "sherpa-onnx-streaming-zipformer-en-2023-06-26",
+      "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26",
+      { { "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx", 71083163, "563fde436d16cf7607cf408cd6b30909819d03162652ef389c2450ced3f45ac1" },
+        { "decoder-epoch-99-avg-1-chunk-16-left-128.onnx", 2092621, "7bf787f90b194b307e5a4ad6a34fadb4e748304c35f78a8d66358a05b13ee6ef" },
+        { "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx", 259335, "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297" },
         { "tokens.txt", 5048, NULL } }, 0, 0 },
-    /* own ATC models (SherpaATCTraining), not on Hugging Face: copied over FTP */
+    /* own ATC models (SherpaATCTraining), not on Hugging Face: copied over FTP (keep them) */
     { "English (ATC v1)", "sherpa-onnx-streaming-zipformer-en-atc-20M-2026-11-19",
       NULL, /* dataset only */
       { { "encoder.int8.onnx", 43063030, "dd12b57f2252e2886f0eef1116259de738e73ef78fd70e6857b8207c2881b623" },
@@ -70,12 +73,6 @@ static stt_lang langs[] = {
       { { "encoder.int8.onnx", 43063030, "8c9fac13de310760262195ac58c8606d38972fb8bf7f1dfaaca0d0b717397fce" },
         { "decoder.onnx", 2093081, "996312eb21f5b55f42413144fbfac7ffd5d3345fbf86d5d1e624cf5e2eb8067e" },
         { "joiner.int8.onnx", 259417, "105a0f82cfd3b8532ce4bde5991ee7617d93af8557446c1f3433290f0e8e528c" },
-        { "tokens.txt", 5048, NULL } }, 0, 0 },
-    { "English (bigger)", "sherpa-onnx-streaming-zipformer-en-2023-06-26",
-      "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26",
-      { { "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx", 71083163, "563fde436d16cf7607cf408cd6b30909819d03162652ef389c2450ced3f45ac1" },
-        { "decoder-epoch-99-avg-1-chunk-16-left-128.onnx", 2092621, "7bf787f90b194b307e5a4ad6a34fadb4e748304c35f78a8d66358a05b13ee6ef" },
-        { "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx", 259335, "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297" },
         { "tokens.txt", 5048, NULL } }, 0, 0 },
     { "French", "sherpa-onnx-streaming-zipformer-fr-kroko-2025-08-06",
       "csukuangfj/sherpa-onnx-streaming-zipformer-fr-kroko-2025-08-06",
@@ -107,6 +104,67 @@ static stt_lang langs[] = {
         { "decoder-epoch-99-avg-1.onnx", 7509745, "5ee0f03a2768ff1d5c83ef3a493243c7935d316cd41280037b14783a3467cc78" },
         { "joiner-epoch-99-avg-1.int8.onnx", 1795562, "a7cf9d82757bdcf786059454495a9ca95e4bd7347f72473fc08d794475c36169" },
         { "tokens.txt", 48697, NULL } }, 0, 0 },
+    /* 2026-12-13: checked with 8 real recordings each (FLEURS): 9-23 % wrong words; Korean has no spaces */
+    { "Italian", "sherpa-onnx-streaming-zipformer-it-kroko",
+      "kouhxp/sherpa-onnx-streaming-zipformer-it-kroko",
+      { { "encoder.onnx", 154878660, "81c436e4f1cc381276859c858e3e881e382d0e0ca77a21bea1fde74c1275f6b2" },
+        { "decoder.onnx", 617488, "f9c8093a12cb93b14e82f9205f1c4f57cb19143e0cca0079c6770c717611961c" },
+        { "joiner.onnx", 336817, "3056ae55986ba4fb6203599baaeebb5f7eeb776798c3146df3bf76a198d172a9" },
+        { "tokens.txt", 6111, "6a6978f5b7c11e5e21102fae7e41b2eb4d4ae2f980f75029804f7083935e0acd" } }, 0, 0 },
+    { "Portuguese", "sherpa-onnx-streaming-zipformer-pt-kroko",
+      "kouhxp/sherpa-onnx-streaming-zipformer-pt-kroko",
+      { { "encoder.onnx", 154878660, "336b9a62fd37d8b94855fcbe0414000aa5f1bd75d4cb907e112bd6b7ef97c52e" },
+        { "decoder.onnx", 617488, "2380832dbb1867779a550aea3948776d6a53ffa1cccd075bb7592ebaf21b7638" },
+        { "joiner.onnx", 336817, "de7afbc23e7e55af7fed85780690b8f883c62b881fe14d546d9677151581962f" },
+        { "tokens.txt", 6239, "ff7e774b59714285d211a524223885fd9884cb878af97635d10042f56dbc56cd" } }, 0, 0 },
+    { "Dutch", "sherpa-onnx-streaming-zipformer-nl-kroko",
+      "kouhxp/sherpa-onnx-streaming-zipformer-nl-kroko",
+      { { "encoder.onnx", 154878660, "200616faee86985fee53f16073f8aa2b745988ef7a1dc7825271c464193d0266" },
+        { "decoder.onnx", 617488, "e5f8003008d4f00b52f0f16fb76544218957115e2b12a6397a89ec6bfe0e21f9" },
+        { "joiner.onnx", 336817, "4813be19995e1188b4b144e69ecb23d2e26e47f7d21b263443e647d8d7edc156" },
+        { "tokens.txt", 6245, "ab848fb36296aa10c7c74740a8248c5a217c60688a508082bfe7dda522b1cb7f" } }, 0, 0 },
+    { "Swedish", "sherpa-onnx-streaming-zipformer-sv-kroko",
+      "kouhxp/sherpa-onnx-streaming-zipformer-sv-kroko",
+      { { "encoder.onnx", 154877618, "60c367201c16f6a8f3fbd7edcf86c2bf59e71455a841fdaacbaf5ea6767273b0" },
+        { "decoder.onnx", 617488, "3424e0908f578d0fd6a1911e73e0d6fc4ef430b8892389d1c49768b5ee75ead1" },
+        { "joiner.onnx", 336817, "194e38c970ca06743439b101b7dcb4b45b4e215d7b6dbc9419f4a1c557286413" },
+        { "tokens.txt", 5710, "1056f06c32724418be18a63275d3ba0acab7247050b68a9bf42acc5adf23357a" } }, 0, 0 },
+    { "Turkish", "sherpa-onnx-streaming-zipformer-tr-kroko",
+      "kouhxp/sherpa-onnx-streaming-zipformer-tr-kroko",
+      { { "encoder.onnx", 154878660, "d36d8abbcbd9d87c5446f296b59a9fce26ccd87c7edb278f61631ef3d02803a2" },
+        { "decoder.onnx", 617489, "08f317129a6ffed14f8755e61d50b1df6ac1cc5af3bdd832b7ea93961199217e" },
+        { "joiner.onnx", 336817, "aa49f0e96e4ef5ea408cb09f4b2ef5785995513b21fd8f04675d2f5f0ffcd1f3" },
+        { "tokens.txt", 5427, "5ce05c054a9034e937c28851ae90adf0767bf11c7e575f7a30b42c237cdfa636" } }, 0, 0 },
+    { "Indonesian", "sherpa-onnx-streaming-zipformer2-id",
+      "spacewave/sherpa-onnx-streaming-zipformer2-id",
+      { { "encoder-iter-100000-avg-15-chunk-32-left-256.int8.onnx", 70103186, "3a6f85f5d199ad0d495562988af017a75d4ae81b51126db240d959b065d6eaad" },
+        { "decoder-iter-100000-avg-15-chunk-32-left-256.onnx", 2093080, "e4b0c49fdd0a2da91ba99a2d2bbf4e392149c19e6abb4d4bc144c5d5f7d7a3e8" },
+        { "joiner-iter-100000-avg-15-chunk-32-left-256.int8.onnx", 259417, "4b89d96292460a92dedcb39e0b17904f10dbad335a8ab11015e567b4864102e0" },
+        { "tokens.txt", 5403, "f0b6f5bf602d96f60d79bb17192c51eeffb6189250f132b1dfdf72b130d66968" } }, 0, 0 },
+    { "Bulgarian", "bulgarian-asr-zipformer-streaming",
+      "preslaff/bulgarian-asr-zipformer-streaming",
+      { { "encoder-epoch-40-avg-6-chunk-32-left-128.int8.onnx", 70487305, "ddbaccbf8432d32ad909372bad4c5133922b2a598a950a158c2422c61e360f8a" },
+        { "decoder-epoch-40-avg-6-chunk-32-left-128.onnx", 2093080, "688da7d093147ce66d881fa0232c1915b2f62f11882f81ed1a4d84507f1f5a0e" },
+        { "joiner-epoch-40-avg-6-chunk-32-left-128.int8.onnx", 259417, "54c1fcfb2daa73c2f302e986ad785bd203cd6eb62f3836bf404972e4245d211d" },
+        { "tokens.txt", 7119, "863ff314c172148a74301a4579eda890e1c957ae797ffffafd295473d9f0f3f5" } }, 0, 0 },
+    { "Slovak", "zipformer2-66m-streaming-sk",
+      "neurlang/zipformer2-66m-streaming-sk",
+      { { "sherpa-onnx/encoder.int8.onnx", 70478964, "1e34d2273ed5eb586a975805b4b8d299c138168d1ff096c47cd07d05e30b38ba" },
+        { "sherpa-onnx/decoder.int8.onnx", 1044051, "695067e00cf5b0d14cffb869f57355438868db750f9438888c9f14d1b75d2c8f" },
+        { "sherpa-onnx/joiner.int8.onnx", 766711, "1f524cac46ec69074a9290dc818ad9f364cf2daee2cab737596a9e6fada1ef83" },
+        { "sherpa-onnx/tokens.txt", 16568, "c16188efd1bf52610152294bfb78bc3e4d0f356d294ea9ea60bc324bb6ea2bb2" } }, 0, 0 },
+    { "Estonian", "streaming-zipformer-et-en",
+      "TalTechNLP/streaming-zipformer.et-en",
+      { { "encoder.int8.onnx", 70107780, "37b1eff8127447f192e3f8eae29fe3893be45a39283e444c9154b489bba6bbde" },
+        { "decoder.onnx", 3117082, "2d55b6207c8aa047360ed4f4bd001d55dad2b6a26cdd89267c0c247106712b64" },
+        { "joiner.int8.onnx", 517416, "7c8d02c85ea42ee6ff13b5a5207e935d001d98a561763ebbfd7a7a127ad374dd" },
+        { "tokens.txt", 11493, "cbe23ea2ef76303d874ab45ef8471b570e565b9048ab0aeda1c7adf2c663ee97" } }, 0, 0 },
+    { "Korean", "sherpa-onnx-streaming-zipformer-korean-2024-06-16",
+      "k2-fsa/sherpa-onnx-streaming-zipformer-korean-2024-06-16",
+      { { "encoder-epoch-99-avg-1.int8.onnx", 126968852, "8d0b1aa24fbedd4e3948564ab7facd151b8ce9b0c48fc987c541de2de3af5697" },
+        { "decoder-epoch-99-avg-1.onnx", 11309084, "b29cfb4575141e50a30a22b2c4579934f3d4f45b83c9c8c08c3aef5a3fa7abfc" },
+        { "joiner-epoch-99-avg-1.int8.onnx", 2581421, "128b80a66a1f718488af8560f9d15895109b99ff3e573f0a0130e03774ef1ced" },
+        { "tokens.txt", 60246, "016bdf0965029263b7ad01b742366ee542ef0bef38261510e8176ff6f2e9e668" } }, 0, 0 },
 };
 #define NLANG (int)(sizeof langs / sizeof langs[0])
 
@@ -702,6 +760,8 @@ static void *dl_thread(void *arg)
     for (int k = 0; k < 4 && !dl_cancel; k++) {
         char out[400], url[400];
         snprintf(out, sizeof out, "%s/%s", part, L->f[k].file);
+        char *slash = strchr(out + strlen(part) + 1, '/');
+        if (slash) { *slash = 0; mkdir(out, 0755); *slash = '/'; } /* some keep the files in a subfolder */
         snprintf(url, sizeof url, HF_URL "%s/resolve/main/%s", L->repo, L->f[k].file);
         struct stat s;
         if (stat(out, &s) == 0 && s.st_size == L->f[k].size) continue; /* already complete */

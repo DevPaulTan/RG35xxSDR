@@ -1,7 +1,10 @@
-# Favourite receivers shown in the START menu.
-# Add them in the app: Browse screen -> highlight a receiver -> press Y.
+# Favourite receivers shown in START menu > FAVOURITES > RECEIVERS.
+# Add them in the app: Browse screen -> highlight a receiver -> press Y,
+#                      or on the radio screen press X + Y (the receiver you are listening to).
 # Remove them in the app: START menu -> highlight a favourite -> press L2.
+# (Favourite stations are kept in stations.txt: UP + X + Y on the radio screen.)
 #
 # You can also edit this file by hand. One receiver per line:
-#   KiwiSDR:   http://xxxx.proxy.kiwisdr.com  My name
-#   OpenWebRX: owrx http://host:8073/  My name      (start the line with "owrx")
+#   KiwiSDR:    http://xxxx.proxy.kiwisdr.com  My name
+#   OpenWebRX:  owrx http://host:8073/  My name      (start the line with "owrx")
+#   SpyServer:  spy host:5555  My name               (start the line with "spy")

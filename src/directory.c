@@ -259,6 +259,78 @@ int dir_parse_owrx(const char *text, dir_entry **out, double my_lat, double my_l
     return n;
 }
 
+/* ---------- SpyServer list (airspy.com/directory/status.json: {"servers":[...]}) ---------- */
+
+static int jbool(const jnode *o, const char *k)
+{
+    jnode *v = json_get(o, k);
+    return v && (v->t == J_BOOL || v->t == J_NUM) && v->num != 0;
+}
+
+int dir_parse_spy(const char *text, dir_entry **out, double my_lat, double my_lon)
+{
+    int cap = 512, n = 0;
+    dir_entry *v = calloc((size_t)cap, sizeof *v);
+    *out = v;
+    jnode *root = json_parse(text, NULL);
+    jnode *arr = root ? json_get(root, "servers") : NULL;
+    if (!arr || arr->t != J_ARR) { json_free(root); return 0; }
+    for (jnode *s = arr->child; s; s = s->next) {
+        if (!jbool(s, "online")) continue;
+        const char *host = json_str(s, "streamingHost", "");
+        int port = (int)json_num(s, "streamingPort", 0);
+        if (!host[0] || port <= 0 || port > 65535) continue;
+        dir_entry e;
+        memset(&e, 0, sizeof e);
+        e.type = NET_SPY;
+        snprintf(e.host, sizeof e.host, "%.127s", host);
+        e.port = port;
+        snprintf(e.path, sizeof e.path, "/");
+        const char *desc = json_str(s, "generalDescription", "");
+        if (!strcasecmp(desc, "no description")) desc = ""; /* (the directory's placeholder) */
+        const char *owner = json_str(s, "ownerName", "");
+        if (!strcasecmp(owner, "anonymous")) owner = "";
+        snprintf(e.name, sizeof e.name, "%.79s", desc[0] ? desc : owner[0] ? owner : host);
+        snprintf(e.loc, sizeof e.loc, "%.55s", owner);
+        snprintf(e.ant, sizeof e.ant, "%.55s", json_str(s, "antennaType", ""));
+        snprintf(e.device, sizeof e.device, "%.15s", json_str(s, "deviceType", ""));
+        snprintf(e.version, sizeof e.version, "%.15s", json_str(s, "serverVersion", ""));
+        clean_text(e.name);
+        clean_text(e.loc);
+        clean_text(e.ant);
+        if (!e.name[0]) snprintf(e.name, sizeof e.name, "%s", e.host);
+        if (!strcmp(e.loc, e.name)) e.loc[0] = 0;
+        e.users = (int)json_num(s, "currentClientCount", -1);
+        e.users_max = (int)json_num(s, "maxClients", -1);
+        e.snr = -1;
+        e.fmin = (long long)json_num(s, "minimumFrequency", 0);
+        e.fmax = (long long)json_num(s, "maximumFrequency", 0);
+        e.full_control = jbool(s, "fullControlAllowed");
+        if (e.fmax > 0) {
+            if (e.fmax < 100e6) snprintf(e.bands, sizeof e.bands, "%g-%g MHZ", e.fmin / 1e6, e.fmax / 1e6);
+            else snprintf(e.bands, sizeof e.bands, "%.0f-%.0f MHZ", e.fmin / 1e6, e.fmax / 1e6);
+        }
+        jnode *pos = json_get(s, "antennaLocation");
+        double la = json_num(pos, "lat", 0), lo = json_num(pos, "long", 0);
+        if (pos && !(la == 0 && lo == 0) && fabs(la) <= 90 && fabs(lo) <= 180) {
+            e.lat = la;
+            e.lon = lo;
+            e.has_pos = 1;
+            snprintf(e.country, sizeof e.country, "%s", country_at(e.lat, e.lon));
+        }
+        e.dist_km = home_dist(my_lat, my_lon, &e);
+        if (n == cap) {
+            cap *= 2;
+            v = realloc(v, (size_t)cap * sizeof *v);
+        }
+        v[n++] = e;
+    }
+    json_free(root);
+    qsort(v, (size_t)n, sizeof *v, cmp_dist);
+    *out = v;
+    return n;
+}
+
 /* ---------- download / cache ---------- */
 
 static void set_msg(directory *d, dir_state s, const char *msg)
@@ -274,6 +346,7 @@ static void install(directory *d, const char *text)
     dir_entry *e = NULL;
     int n = 0;
     if (d->type == NET_KIWI) n = dir_parse_kiwi(text, &e, d->my_lat, d->my_lon);
+    else if (d->type == NET_SPY) n = dir_parse_spy(text, &e, d->my_lat, d->my_lon);
     else n = dir_parse_owrx(text, &e, d->my_lat, d->my_lon);
     pthread_mutex_lock(&d->m);
     free(d->e);
@@ -282,7 +355,10 @@ static void install(directory *d, const char *text)
     pthread_mutex_unlock(&d->m);
 }
 
-static const char *cache_name(directory *d) { return d->type == NET_KIWI ? KIWI_CACHE : "owrx_list.json"; }
+static const char *cache_name(directory *d)
+{
+    return d->type == NET_KIWI ? KIWI_CACHE : d->type == NET_SPY ? "spy_list.json" : "owrx_list.json";
+}
 
 static void *fetch_thread(void *arg)
 {
@@ -293,6 +369,8 @@ static void *fetch_thread(void *arg)
     int r = -1;
     if (d->type == NET_KIWI)
         r = http_get(KIWI_LIST_HOST, 80, KIWI_LIST_PATH, 0, &body, &len, &d->bytes, err, sizeof err);
+    else if (d->type == NET_SPY)
+        r = http_get("airspy.com", 443, "/directory/status.json", 1, &body, &len, &d->bytes, err, sizeof err);
     else
         r = http_get("www.receiverbook.de", 443, "/map?type=openwebrx", 1, &body, &len, &d->bytes, err, sizeof err);
     if (r == 0 && d->type == NET_OWRX) {

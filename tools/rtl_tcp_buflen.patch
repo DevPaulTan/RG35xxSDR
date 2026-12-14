@@ -1,0 +1,41 @@
+diff --git a/src/rtl_tcp.c b/src/rtl_tcp.c
+index 0d5e1d2..309455b 100644
+--- a/src/rtl_tcp.c
++++ b/src/rtl_tcp.c
+@@ -393,6 +393,7 @@ int main(int argc, char **argv)
+ 	char remportinfo[NI_MAXSERV];
+ 	int aiErr;
+ 	uint32_t buf_num = 0;
++	uint32_t buf_len = 0;
+ 	int dev_index = 0;
+ 	int dev_given = 0;
+ 	int gain = 0;
+@@ -415,7 +416,7 @@ int main(int argc, char **argv)
+ 	struct sigaction sigact, sigign;
+ #endif
+ 
+-	while ((opt = getopt(argc, argv, "a:p:f:g:s:b:n:d:P:TD")) != -1) {
++	while ((opt = getopt(argc, argv, "a:p:f:g:s:b:l:n:d:P:TD")) != -1) {
+ 		switch (opt) {
+ 		case 'd':
+ 			dev_index = verbose_device_search(optarg);
+@@ -439,6 +440,10 @@ int main(int argc, char **argv)
+ 		case 'b':
+ 			buf_num = atoi(optarg);
+ 			break;
++		case 'l':
++			buf_len = (uint32_t)atoi(optarg);
++			buf_len -= buf_len % 512; /* USB packets */
++			break;
+ 		case 'n':
+ 			llbuf_num = atoi(optarg);
+ 			break;
+@@ -636,7 +641,7 @@ int main(int argc, char **argv)
+ 		r = pthread_create(&command_thread, &attr, command_worker, NULL);
+ 		pthread_attr_destroy(&attr);
+ 
+-		r = rtlsdr_read_async(dev, rtlsdr_callback, NULL, buf_num, 0);
++		r = rtlsdr_read_async(dev, rtlsdr_callback, NULL, buf_num, buf_len);
+ 
+ 		pthread_join(tcp_worker_thread, &status);
+ 		pthread_join(command_thread, &status);
