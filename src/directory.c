@@ -51,6 +51,24 @@ static void clean_text(char *s)
     if (start != s) memmove(s, start, strlen(start) + 1);
 }
 
+/* some OpenWebRX owners put HTML in their receiver name ("<span style="color: #FFFF00;">De Tester</span>"):
+ * keep the text, drop the tags (before the name is cut to fit, or only the tag would be left) */
+static void strip_tags(const char *in, char *out, size_t n)
+{
+    size_t o = 0;
+    for (const char *p = in; *p && o + 1 < n; p++) {
+        if (*p == '<' && (isalpha((unsigned char)p[1]) || p[1] == '/')) {
+            const char *gt = strchr(p, '>');
+            if (!gt) break;
+            p = gt;
+            if (o && out[o - 1] != ' ') out[o++] = ' ';
+            continue;
+        }
+        out[o++] = *p;
+    }
+    out[o] = 0;
+}
+
 static const char *skip_ws(const char *p)
 {
     while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
@@ -208,7 +226,15 @@ int dir_parse_kiwi(const char *text, dir_entry **out, double my_lat, double my_l
 
 /* ---------- OpenWebRX list (receiverbook.de map page, "var receivers = [...]") ---------- */
 
+/* receiverbook.de lists several kinds; want = its "type" ("OpenWebRX", "KiwiSDR") */
+static int parse_rb(const char *text, dir_entry **out, double my_lat, double my_lon, const char *want, net_type nt);
+
 int dir_parse_owrx(const char *text, dir_entry **out, double my_lat, double my_lon)
+{
+    return parse_rb(text, out, my_lat, my_lon, "OpenWebRX", NET_OWRX);
+}
+
+static int parse_rb(const char *text, dir_entry **out, double my_lat, double my_lon, const char *want, net_type nt)
 {
     int cap = 512, n = 0;
     dir_entry *v = calloc((size_t)cap, sizeof *v);
@@ -224,15 +250,21 @@ int dir_parse_owrx(const char *text, dir_entry **out, double my_lat, double my_l
         jnode *coords = json_get(json_get(site, "location"), "coordinates");
         jnode *lon = json_at(coords, 0), *lat = json_at(coords, 1);
         for (jnode *r = json_get(site, "receivers") ? json_get(site, "receivers")->child : NULL; r; r = r->next) {
-            if (strcmp(json_str(r, "type", ""), "OpenWebRX") != 0) continue;
+            if (strcmp(json_str(r, "type", ""), want) != 0) continue;
             dir_entry e;
             memset(&e, 0, sizeof e);
-            e.type = NET_OWRX;
+            e.type = nt;
             if (!url_split(json_str(r, "url", ""), e.host, sizeof e.host, &e.port, e.path, sizeof e.path, &e.tls))
                 continue;
+            if (nt == NET_KIWI && e.tls) continue; /* (the KiwiSDR client has no https) */
+            char *frag = strchr(e.path, '#'); /* "/#freq=145550000,mod=nfm": a link to a tuning, not a receiver */
+            if (frag) *frag = 0;
             const char *rl = json_str(r, "label", "");
-            snprintf(e.name, sizeof e.name, "%.79s", *rl ? rl : label);
-            snprintf(e.loc, sizeof e.loc, "%.55s", label);
+            char nb[512], lb[512];
+            strip_tags(*rl ? rl : label, nb, sizeof nb);
+            strip_tags(label, lb, sizeof lb);
+            snprintf(e.name, sizeof e.name, "%.79s", nb);
+            snprintf(e.loc, sizeof e.loc, "%.55s", lb);
             snprintf(e.version, sizeof e.version, "%.15s", json_str(r, "version", ""));
             clean_text(e.name);
             clean_text(e.loc);
@@ -289,7 +321,7 @@ int dir_parse_spy(const char *text, dir_entry **out, double my_lat, double my_lo
         const char *desc = json_str(s, "generalDescription", "");
         if (!strcasecmp(desc, "no description")) desc = ""; /* (the directory's placeholder) */
         const char *owner = json_str(s, "ownerName", "");
-        if (!strcasecmp(owner, "anonymous")) owner = "";
+        if (!strcasecmp(owner, "anonymous") || !strncasecmp(owner, "John Doe", 8)) owner = ""; /* placeholders: "John Doe L8ZEE" is on 4 unrelated IPs */
         snprintf(e.name, sizeof e.name, "%.79s", desc[0] ? desc : owner[0] ? owner : host);
         snprintf(e.loc, sizeof e.loc, "%.55s", owner);
         snprintf(e.ant, sizeof e.ant, "%.55s", json_str(s, "antennaType", ""));
@@ -341,13 +373,168 @@ static void set_msg(directory *d, dir_state s, const char *msg)
     pthread_mutex_unlock(&d->m);
 }
 
+/* KiwiSDR: kiwisdr.com's public list (rx.linkfanel.net mirror) + the KiwiSDRs receiverbook.de
+ * has that it does not. Some KiwiSDRs are listed on receiverbook only (their owners have not
+ * listed them on kiwisdr.com), so without this the app never showed them. */
+#define KIWI_RB_CACHE "kiwi_rb_list.json"
+
+static int is_proxy(const char *h) { return strstr(h, ".proxy") != NULL; } /* x.proxy[2].kiwisdr.com */
+
+/* one KiwiSDR seen twice? (the two lists, and kiwisdr.com's own list, use different addresses)
+ *  - two kiwisdr.com proxy addresses: the proxy name is the receiver, whatever the port
+ *    (kiwisdr.com says thalheim-1.proxy.kiwisdr.com:80, receiverbook ...:8073 - one receiver);
+ *    two different proxy names = two receivers (ja7kbr / ja7kbr2)
+ *  - one host, two ports: two receivers (G8URE Chichester 8071-8079), unless the port is the same
+ *  - otherwise (domain vs IP, proxy vs direct): the same name in the same place.
+ * loose = the receiverbook merge: its labels can be cut shorter, so 24 letters, or the same
+ * spot + 10 letters. */
+static int same_kiwi(const dir_entry *a, const dir_entry *b, int loose)
+{
+    int pa = is_proxy(a->host), pb = is_proxy(b->host);
+    if (pa && pb) { /* the id is the receiver: 21991.proxy and 21991.proxy2 answered with one uptime */
+        const char *da = strchr(a->host, '.'), *db = strchr(b->host, '.');
+        size_t la = da ? (size_t)(da - a->host) : strlen(a->host), lb = db ? (size_t)(db - b->host) : strlen(b->host);
+        return la == lb && !strncasecmp(a->host, b->host, la);
+    }
+    if (!pa && !pb && !strcasecmp(a->host, b->host)) return a->port == b->port;
+    int close = !a->has_pos || !b->has_pos || (fabs(a->lat - b->lat) < 0.02 && fabs(a->lon - b->lon) < 0.02);
+    if (!loose) return close && !strcasecmp(a->name, b->name);
+    return (close && !strncasecmp(a->name, b->name, 24)) ||
+           (a->has_pos && b->has_pos && close && !strncasecmp(a->name, b->name, 10));
+}
+
+static int kiwi_merge_rb(dir_entry **pe, int n, double my_lat, double my_lon)
+{
+    struct stat sb;
+    if (stat(KIWI_RB_CACHE, &sb) != 0) return n;
+    FILE *f = fopen(KIWI_RB_CACHE, "rb");
+    if (!f) return n;
+    char *buf = malloc((size_t)sb.st_size + 1);
+    size_t got = fread(buf, 1, (size_t)sb.st_size, f);
+    buf[got] = 0;
+    fclose(f);
+    dir_entry *r = NULL;
+    int nr = parse_rb(buf, &r, my_lat, my_lon, "KiwiSDR", NET_KIWI);
+    free(buf);
+    int added = 0;
+    if (nr > 0) {
+        dir_entry *e = realloc(*pe, (size_t)(n + nr) * sizeof *e);
+        if (e) {
+            *pe = e;
+            for (int i = 0; i < nr; i++) {
+                /* the same receiver is often under another address on each list (kiwisdr.com proxy
+                 * name vs the owner's domain): also the same name, or the same spot + name start */
+                int dup = 0;
+                for (int j = 0; j < n && !dup; j++) dup = same_kiwi(&e[j], &r[i], 1);
+                if (!dup) e[n + added++] = r[i];
+            }
+            n += added;
+            qsort(e, (size_t)n, sizeof *e, cmp_dist);
+        }
+    }
+    free(r);
+    fprintf(stderr, "[dir] KiwiSDR: %d more from receiverbook.de (not on kiwisdr.com)\n", added);
+    return n;
+}
+
+/* KiwiSDR list clean-up (user 2026-12-22 "do we have redundant or duplicated entries?" - a dump
+ * of the 928 entries showed):
+ *  1. the same address twice (in kiwisdr.com's own list: 79.238.108.122:8073, 21128.proxy...)
+ *  2. one receiver under two addresses - owner's domain vs its IP, or a kiwisdr.com proxy vs the
+ *     direct address (Elektron ddns/IP, F5NKP IP/freebox, W4KEL proxy/IP, Tauranga x3 ...):
+ *     same name + same place + same port (or one of them is a proxy: proxies are all port 80).
+ *     Two proxy ids, or two ports on one host, are kept: those are separate receivers.
+ *  3. separate receivers with one name (G8URE Chichester: 7 on ports 8071-8079, VK3KHZ: 8 cards):
+ *     kept, with the port (or proxy id) added so they can be told apart. */
+/* OpenWebRX (receiverbook.de), checked 2026-12-22 by reading each suspect's /status.json - both
+ * addresses gave the same receiver name and the same SDR + profile set:
+ *  - one host on http and https (GOLEM :80/:443, RCC01 Danville, Strato :8073/:443, Gudynas)
+ *  - two domains for one receiver (SDRPT2/3 sapo.pt + ddns.net, Hispalis, TA2OM, Maarssen, R2BQA
+ *    name/IP, Zikerfy .com/.online, OE3XSA, EA7CL, Bremen dynv6/myfritz, ON4IPR x4)
+ * so: the same name in the same place (both have a position) = one receiver, whatever the address.
+ * Separate receivers at one site had their own names (Poitiers A/B, Thunder SDR/SDR2, M8YRT No.1/2).
+ * The https one is kept: several http ports no longer answer (astroradio :80, nkpa :80). */
+static int same_owrx(const dir_entry *a, const dir_entry *b)
+{
+    return a->has_pos && b->has_pos && fabs(a->lat - b->lat) < 0.02 && fabs(a->lon - b->lon) < 0.02 &&
+           !strcasecmp(a->name, b->name);
+}
+
+/* SpyServer (airspy.com list): one host:port is one server; a host's other ports are other dongles
+ * (176.20.129.192: Es'hail-2 / Inmarsat / UHF Satcom). Only the exact address twice is dropped. */
+static int list_dedupe(dir_entry *e, int n, net_type nt)
+{
+    int same_addr = 0, two_addr = 0, labelled = 0;
+    char *drop = calloc((size_t)n + 1, 1);
+    for (int i = 0; i < n; i++) {
+        if (drop[i]) continue;
+        for (int j = i + 1; j < n; j++) {
+            if (drop[j]) continue;
+            int dup = 0;
+            if (e[i].port == e[j].port && !strcasecmp(e[i].host, e[j].host) && !strcmp(e[i].path, e[j].path)) {
+                dup = 1;
+                same_addr++;
+            } else if (nt == NET_KIWI ? same_kiwi(&e[i], &e[j], 0) : nt == NET_OWRX && same_owrx(&e[i], &e[j])) {
+                dup = 1;
+                two_addr++;
+            }
+            if (!dup) continue;
+            /* keep the one that says how many listen (KiwiSDR) / the https one (OpenWebRX) */
+            if ((e[i].users_max <= 0 && e[j].users_max > 0) || (nt == NET_OWRX && !e[i].tls && e[j].tls)) {
+                dir_entry t = e[i];
+                e[i] = e[j];
+                e[j] = t;
+            }
+            if (getenv("SDR_DIR_DUMP")) /* dev aid: dropped = kept */
+                fprintf(stderr, "[dup] %s:%d%s = %s:%d%s | %.40s\n", e[j].host, e[j].port, e[j].path, e[i].host, e[i].port,
+                        e[i].path, e[i].name);
+            drop[j] = 1;
+        }
+    }
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (!drop[i]) e[m++] = e[i];
+    free(drop);
+    /* 3: one name, several receivers */
+    char *tag = calloc((size_t)m + 1, 1); /* 1 = shares its name, 2 = and its host */
+    for (int i = 0; i < m; i++)
+        for (int j = i + 1; j < m; j++)
+            if (!strcasecmp(e[i].name, e[j].name)) {
+                int t = !strcasecmp(e[i].host, e[j].host) ? 2 : 1;
+                if (tag[i] < t) tag[i] = (char)t;
+                if (tag[j] < t) tag[j] = (char)t;
+            }
+    for (int i = 0; i < m; i++) {
+        if (!tag[i]) continue;
+        char sfx[64];
+        if (is_proxy(e[i].host)) {
+            const char *dot = strchr(e[i].host, '.');
+            snprintf(sfx, sizeof sfx, " - %.*s", dot ? (int)(dot - e[i].host) : 20, e[i].host);
+        } else if (!strcasecmp(e[i].name, e[i].host)) snprintf(sfx, sizeof sfx, ":%d", e[i].port); /* (unnamed) */
+        else if (tag[i] == 2 || nt == NET_KIWI) snprintf(sfx, sizeof sfx, " - PORT %d", e[i].port);
+        else snprintf(sfx, sizeof sfx, " - %.50s", e[i].host);
+        size_t room = sizeof e[i].name - 1 - strlen(sfx);
+        e[i].name[room < strlen(e[i].name) ? room : strlen(e[i].name)] = 0;
+        strncat(e[i].name, sfx, sizeof e[i].name - 1 - strlen(e[i].name));
+        labelled++;
+    }
+    free(tag);
+    fprintf(stderr, "[dir] %s clean-up: %d same address, %d same receiver at 2 addresses, %d labelled (shared name)\n",
+            nt == NET_KIWI ? "KiwiSDR" : nt == NET_OWRX ? "OpenWebRX" : "SpyServer", same_addr, two_addr, labelled);
+    return m;
+}
+
 static void install(directory *d, const char *text)
 {
     dir_entry *e = NULL;
     int n = 0;
-    if (d->type == NET_KIWI) n = dir_parse_kiwi(text, &e, d->my_lat, d->my_lon);
+    if (d->type == NET_KIWI) {
+        n = dir_parse_kiwi(text, &e, d->my_lat, d->my_lon);
+        n = kiwi_merge_rb(&e, n, d->my_lat, d->my_lon);
+    }
     else if (d->type == NET_SPY) n = dir_parse_spy(text, &e, d->my_lat, d->my_lon);
     else n = dir_parse_owrx(text, &e, d->my_lat, d->my_lon);
+    n = list_dedupe(e, n, d->type);
     pthread_mutex_lock(&d->m);
     free(d->e);
     d->e = e;
@@ -402,6 +589,19 @@ static void *fetch_thread(void *arg)
     if (f) {
         fwrite(body, 1, len, f);
         fclose(f);
+    }
+    if (d->type == NET_KIWI) { /* + receiverbook's KiwiSDRs (kiwi_merge_rb); failing keeps the old copy */
+        char *rb = NULL, rerr[128];
+        size_t rlen = 0;
+        if (http_get("www.receiverbook.de", 443, "/map?type=kiwisdr", 1, &rb, &rlen, NULL, rerr, sizeof rerr) == 0 && rb) {
+            char *s = strstr(rb, "var receivers = ");
+            char *e = s ? strstr(s, "];") : NULL;
+            if (s && e) {
+                FILE *rf = fopen(KIWI_RB_CACHE, "wb");
+                if (rf) { fwrite(s + 16, 1, (size_t)(e + 1 - (s + 16)), rf); fclose(rf); }
+            }
+        } else fprintf(stderr, "[dir] receiverbook.de KiwiSDR list: %s\n", rerr);
+        free(rb);
     }
     install(d, body);
     free(body);
@@ -467,6 +667,8 @@ void dir_refresh(directory *d, double my_lat, double my_lon, int force, int max_
     dir_load_cache(d);
 
     int age = d->fetched ? (int)(time(NULL) - d->fetched) : -1;
+    struct stat rbs;
+    if (d->type == NET_KIWI && stat(KIWI_RB_CACHE, &rbs) != 0) force = 1; /* (receiverbook part never fetched) */
     if (!force && d->n > 0 && age >= 0 && age < max_age_s) {
         char m[64];
         snprintf(m, sizeof m, "List from %d min ago", age / 60);

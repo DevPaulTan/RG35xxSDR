@@ -47,6 +47,9 @@ void kiwi_set_agc(kiwi *k, int on, int man_gain);
 
 kiwi_state kiwi_status(kiwi *k, char *msg, size_t msglen);
 float kiwi_smeter_dbm(kiwi *k);
+/* listeners now (this one included; -1 = not known yet), and the channels the receiver has
+ * (-1 = unknown): asked every 5 s on the sound connection (SET GET_USERS -> MSG user_cb) */
+int kiwi_users(kiwi *k, int *max);
 double kiwi_max_khz(kiwi *k);
 
 /* Diagnostics for the --test mode. */

@@ -54,6 +54,7 @@ int rtl_stereo_pilot(rtl *r); /* 1 = the station broadcasts stereo (pilot locked
 /* rtl_start(r, "spy:HOST:PORT") plays an Airspy SpyServer through the same demodulator.
  * Its tunable range (Hz) once connected: returns 0 when not known (or not a SpyServer). */
 int rtl_spy_range(rtl *r, double *lo, double *hi);
+int rtl_spy_control(rtl *r, int *changes);
 void rtl_set_bias_tee(rtl *r, int on);
 int rtl_get_gains(rtl *r, int *tenth_db, int max); /* the tuner's gain steps (0 = not open) */
 int rtl_gain_now(rtl *r);                 /* gain in use (tenths), -1 = AGC */

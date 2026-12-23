@@ -15,6 +15,7 @@ typedef struct {
     char receiver_name[80];
     int has_sam, has_wfm;
     int has_bcfm;         /* OpenWebRX+ broadcast FM stereo decoder (used for WFM) */
+    int clients;          /* listeners now, this app included ("clients" message); 0 = not told yet */
 } owrx_info;
 
 owrx *owrx_create(const kiwi_callbacks *cb);

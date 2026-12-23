@@ -1,7 +1,8 @@
 /* controls.h - "Settings > Controls" for our RG35XX apps (header-only), the same as in Audiobooks:
  * a list of the app's functions; pick one with A, then hold the new button or combo (up to 3
  * buttons) and let go. A combo another function already uses is swapped with it. Y = this one
- * back to default. Holding RIGHT + B + A anywhere puts every control back to default.
+ * back to default. Holding RIGHT + Y + B + A for 2 s anywhere puts every control back to default
+ * (4 buttons: no binding can use it, bindings have up to 3). The page's "Reset all" row asks first.
  * Saved in the app's own folder: controls.cfg (key=select+start lines).
  *
  * The buttons are the logical ones of btnmap.h (BM_*), so the device layout (Plus / H) is
@@ -30,8 +31,40 @@
 #define CTL_EAT (-2)
 #define CTL_BIT(a) (1u << (a))
 #define CTL_NBTN BM_VOLUP /* buttons that can be bound: LEFT .. MENU */
-#define CTL_RESET (CTL_BIT(BM_RIGHT) | CTL_BIT(BM_B) | CTL_BIT(BM_A))
+#define CTL_RESET (CTL_BIT(BM_RIGHT) | CTL_BIT(BM_Y) | CTL_BIT(BM_B) | CTL_BIT(BM_A))
+#define CTL_RESET_MS 2000 /* how long the reset combo must be held */
 #define CTL_CAP_MS 6000
+/* Sticks (RG35XX H): eight extra buttons after the BM_* ones, bindable like any other.
+ * Right stick first, then the left stick. */
+#define CTL_RS_UP (BM_COUNT)
+#define CTL_RS_DOWN (BM_COUNT + 1)
+#define CTL_RS_LEFT (BM_COUNT + 2)
+#define CTL_RS_RIGHT (BM_COUNT + 3)
+#define CTL_LS_UP (BM_COUNT + 4)
+#define CTL_LS_DOWN (BM_COUNT + 5)
+#define CTL_LS_LEFT (BM_COUNT + 6)
+#define CTL_LS_RIGHT (BM_COUNT + 7)
+#define CTL_NALL (BM_COUNT + 8)
+/* all stick bits: the eight directions + pressing a stick (L3 / R3, RG35XX H) */
+#define CTL_STICKS ((((1u << 8) - 1) << BM_COUNT) | CTL_BIT(BM_L3) | CTL_BIT(BM_R3))
+
+BM_FN int ctl_bindable(int a)
+{
+    return (a >= 0 && a < CTL_NBTN) || a == BM_L3 || a == BM_R3 || (a >= CTL_RS_UP && a < CTL_NALL);
+}
+BM_FN const char *ctl_bname(int a) /* controls.cfg name ("l3" / "r3" for the stick presses) */
+{
+    static const char *const st[] = { "rs_up", "rs_down", "rs_left", "rs_right", "ls_up", "ls_down", "ls_left", "ls_right" };
+    return a >= CTL_RS_UP && a < CTL_NALL ? st[a - CTL_RS_UP] : bm_names[a];
+}
+BM_FN const char *ctl_blabel(int a) /* on screen */
+{
+    static const char *const st[] = { "R-STICK UP", "R-STICK DOWN", "R-STICK LEFT", "R-STICK RIGHT",
+                                      "L-STICK UP", "L-STICK DOWN", "L-STICK LEFT", "L-STICK RIGHT" };
+    if (a == BM_L3) return "L-STICK PRESS";
+    if (a == BM_R3) return "R-STICK PRESS";
+    return a >= CTL_RS_UP && a < CTL_NALL ? st[a - CTL_RS_UP] : bm_labels[a];
+}
 
 typedef struct {
     const char *key, *label; /* key in controls.cfg, label in the list */
@@ -56,10 +89,18 @@ BM_VAR struct {
     int open, sel, top, nrows, closed_flag;
     int rows[CTL_MAXF + 16]; /* < 0: group header -1-g; CTL_MAXF = "reset all"; else a function */
     int cap, cap_f, cap_any;
+    int no_sticks; /* device without sticks (RG35XX Plus): the stick rows are hidden */
+    int ls_off, rs_off; /* "Left stick" / "Right stick" OFF on the Controls page: that stick does nothing */
+    int stick_group;    /* the section the two stick on/off rows go in (set by the app; default 0) */
+    Uint32 confirm_t;   /* "Reset all" row: first A pressed at (asks for a second A) */
+    Uint32 reset_t;     /* reset combo held since (0 = not held) */
     unsigned cap_mask, cap_ignore;
     Uint32 cap_t0;
     char msg[140];
     Uint32 msg_t;
+    /* optional (set by the app): draws text cut to maxw pixels; animate = scroll a long text
+     * back and forth. Without it, long labels are drawn as they are. */
+    int (*marquee)(int x, int y, int size, uint32_t c, const char *s, int maxw, int animate);
 } ctl;
 
 BM_FN int ctl_popcnt(unsigned m) { return __builtin_popcount(m); }
@@ -67,12 +108,14 @@ BM_FN int ctl_popcnt(unsigned m) { return __builtin_popcount(m); }
 BM_FN void ctl_mask_str(unsigned m, char *dst, size_t n) /* "SELECT + X" */
 {
     static const int order[] = { BM_SELECT, BM_MENU, BM_START, BM_L1, BM_R1, BM_L2, BM_R2, BM_UP, BM_DOWN,
-                                 BM_LEFT, BM_RIGHT, BM_Y, BM_X, BM_B, BM_A };
+                                 BM_LEFT, BM_RIGHT, BM_Y, BM_X, BM_B, BM_A,
+                                 CTL_LS_UP, CTL_LS_DOWN, CTL_LS_LEFT, CTL_LS_RIGHT, BM_L3,
+                                 CTL_RS_UP, CTL_RS_DOWN, CTL_RS_LEFT, CTL_RS_RIGHT, BM_R3 };
     dst[0] = 0;
     for (size_t i = 0; i < sizeof order / sizeof order[0]; i++)
         if (m & CTL_BIT(order[i])) {
             size_t l = strlen(dst);
-            snprintf(dst + l, n - l, "%s%s", l ? " + " : "", bm_labels[order[i]]);
+            snprintf(dst + l, n - l, "%s%s", l ? " + " : "", ctl_blabel(order[i]));
         }
     if (!dst[0]) snprintf(dst, n, "not set");
 }
@@ -99,16 +142,17 @@ BM_FN void ctl_save(void)
     snprintf(tmp, sizeof tmp, "%s.tmp", ctl.path);
     FILE *f = fopen(tmp, "w");
     if (!f) { fprintf(stderr, "controls: cannot write %s\n", tmp); return; }
-    fprintf(f, "# Settings > Controls: up to 3 buttons joined with +. RIGHT + B + A held together resets all.\n");
+    fprintf(f, "# Settings > Controls: up to 3 buttons joined with +. RIGHT + Y + B + A held 2 s resets all.\n");
     for (int i = 0; i < ctl.n; i++) {
         char v[96] = "";
-        for (int a = 0; a < CTL_NBTN; a++)
-            if (ctl.bind[i] & CTL_BIT(a)) {
+        for (int a = 0; a < CTL_NALL; a++)
+            if (ctl_bindable(a) && (ctl.bind[i] & CTL_BIT(a))) {
                 size_t l = strlen(v);
-                snprintf(v + l, sizeof v - l, "%s%s", l ? "+" : "", bm_names[a]);
+                snprintf(v + l, sizeof v - l, "%s%s", l ? "+" : "", ctl_bname(a));
             }
         fprintf(f, "%s=%s\n", ctl.fn[i].key, v[0] ? v : "none");
     }
+    fprintf(f, "left_stick=%s\nright_stick=%s\n", ctl.ls_off ? "off" : "on", ctl.rs_off ? "off" : "on");
     fflush(f);
     fsync(fileno(f));
     fclose(f);
@@ -133,10 +177,12 @@ BM_FN void ctl_init(const ctl_fn *fns, int n, const char *const *groups, int ngr
         char *eq = strchr(line, '=');
         if (line[0] == '#' || !eq) continue;
         *eq++ = 0;
+        if (!strcmp(line, "left_stick")) { ctl.ls_off = !strncasecmp(eq, "off", 3); continue; }
+        if (!strcmp(line, "right_stick")) { ctl.rs_off = !strncasecmp(eq, "off", 3); continue; }
         unsigned m = 0;
         for (char *tok = strtok(eq, "+ "); tok; tok = strtok(NULL, "+ "))
-            for (int a = 0; a < CTL_NBTN; a++)
-                if (!strcasecmp(tok, bm_names[a])) m |= CTL_BIT(a);
+            for (int a = 0; a < CTL_NALL; a++)
+                if (ctl_bindable(a) && !strcasecmp(tok, ctl_bname(a))) m |= CTL_BIT(a);
         if (ctl_popcnt(m) > 3 || m == CTL_RESET) continue;
         for (int i = 0; i < ctl.n; i++)
             if (!strcmp(line, ctl.fn[i].key)) ctl.bind[i] = m;
@@ -161,7 +207,7 @@ BM_FN int ctl_find(unsigned m)
  * the combo doesn't also run it. The D-pad always acts at once (tuning, scrolling). */
 BM_FN int ctl_deferred(int a)
 {
-    if (a <= BM_DOWN || ctl_find(CTL_BIT(a)) < 0) return 0;
+    if (a <= BM_DOWN || a >= CTL_RS_UP || ctl_find(CTL_BIT(a)) < 0) return 0; /* sticks too */
     for (int f = 0; f < ctl.n; f++)
         if (ctl_popcnt(ctl.bind[f]) > 1 && (ctl.bind[f] & CTL_BIT(a)) && ctl_group_on(ctl.fn[f].group)) return 1;
     return 0;
@@ -174,16 +220,37 @@ BM_FN void ctl_say(const char *s)
     if (!ctl.open && ctl.toast) ctl.toast(s);
 }
 
+/* a row only for a stick (its default is a stick direction) on a device without sticks */
+#define CTL_LS_BITS (CTL_BIT(CTL_LS_UP) | CTL_BIT(CTL_LS_DOWN) | CTL_BIT(CTL_LS_LEFT) | CTL_BIT(CTL_LS_RIGHT) | CTL_BIT(BM_L3))
+#define CTL_RS_BITS (CTL_BIT(CTL_RS_UP) | CTL_BIT(CTL_RS_DOWN) | CTL_BIT(CTL_RS_LEFT) | CTL_BIT(CTL_RS_RIGHT) | CTL_BIT(BM_R3))
+#define CTL_ROW_LSTICK (CTL_MAXF + 1) /* the two on/off rows at the top of the page */
+#define CTL_ROW_RSTICK (CTL_MAXF + 2)
+BM_FN int ctl_row_hidden(int f)
+{
+    unsigned d = ctl.fn[f].def;
+    return (ctl.no_sticks && (d & CTL_STICKS)) || (ctl.ls_off && (d & CTL_LS_BITS)) || (ctl.rs_off && (d & CTL_RS_BITS));
+}
+
 BM_FN void ctl_build_rows(void)
 {
     ctl.nrows = 0;
     for (int g = 0; g < ctl.ngroups; g++) {
-        int any = 0;
-        for (int f = 0; f < ctl.n; f++) any |= ctl.fn[f].group == g;
+        int sticks = g == ctl.stick_group && !ctl.no_sticks; /* RG35XX H: the sticks' section */
+        int any = sticks;
+        for (int f = 0; f < ctl.n; f++) any |= ctl.fn[f].group == g && !ctl_row_hidden(f);
         if (!any) continue;
         ctl.rows[ctl.nrows++] = -1 - g;
+        if (sticks) { /* each stick: its on/off row, then its own rows; then anything else */
+            ctl.rows[ctl.nrows++] = CTL_ROW_LSTICK;
+            for (int f = 0; f < ctl.n; f++)
+                if (ctl.fn[f].group == g && (ctl.fn[f].def & CTL_LS_BITS) && !ctl_row_hidden(f)) ctl.rows[ctl.nrows++] = f;
+            ctl.rows[ctl.nrows++] = CTL_ROW_RSTICK;
+            for (int f = 0; f < ctl.n; f++)
+                if (ctl.fn[f].group == g && (ctl.fn[f].def & CTL_RS_BITS) && !ctl_row_hidden(f)) ctl.rows[ctl.nrows++] = f;
+        }
         for (int f = 0; f < ctl.n; f++)
-            if (ctl.fn[f].group == g) ctl.rows[ctl.nrows++] = f;
+            if (ctl.fn[f].group == g && !ctl_row_hidden(f) && !(sticks && (ctl.fn[f].def & CTL_STICKS)))
+                ctl.rows[ctl.nrows++] = f;
     }
     ctl.rows[ctl.nrows++] = CTL_MAXF;
 }
@@ -192,10 +259,11 @@ BM_FN void ctl_open(void)
 {
     ctl_build_rows();
     ctl.open = 1;
-    ctl.sel = 1;
+    ctl.sel = 1; /* the first row under the first heading */
     ctl.top = 0;
     ctl.cap = 0;
     ctl.msg[0] = 0;
+    ctl.confirm_t = 0;
     ctl.eat |= ctl.held; /* the A that opened it */
 }
 
@@ -223,7 +291,6 @@ BM_FN void ctl_capture_finish(void)
     ctl.cap_any = 0;
     ctl.cap_t0 = SDL_GetTicks();
     if (ctl_popcnt(m) > 3) { ctl_say("Up to 3 buttons - try again"); return; }
-    if (m == CTL_RESET) { ctl_say("RIGHT + B + A is kept for \"reset all\" - try another"); return; }
     if ((ctl.fn[f].flags & CTL_COMBO) && ctl_popcnt(m) < 2) {
         ctl_say("This one needs a combo, e.g. SELECT + a button");
         return;
@@ -245,6 +312,12 @@ BM_FN void ctl_screen_action(int a, int repeat)
 {
     if (ctl.cap) return;
     int r;
+    if (a >= CTL_LS_UP && a <= CTL_LS_RIGHT) /* the left stick moves through the list like the D-pad */
+        a = a == CTL_LS_UP ? BM_UP : a == CTL_LS_DOWN ? BM_DOWN : a == CTL_LS_LEFT ? BM_LEFT : BM_RIGHT;
+    if (!repeat && ctl.confirm_t && (a != BM_A || ctl.rows[ctl.sel] != CTL_MAXF)) { /* reset question cancelled */
+        ctl.confirm_t = 0;
+        ctl.msg[0] = 0;
+    }
     switch (a) {
     case BM_UP:
     case BM_DOWN: {
@@ -272,6 +345,13 @@ BM_FN void ctl_screen_action(int a, int repeat)
         break;
     case BM_Y:
         r = ctl.rows[ctl.sel];
+        if (!repeat && (r == CTL_ROW_LSTICK || r == CTL_ROW_RSTICK)) { /* default = ON */
+            if (r == CTL_ROW_LSTICK) ctl.ls_off = 0; else ctl.rs_off = 0;
+            ctl_build_rows();
+            ctl_save();
+            ctl_say(r == CTL_ROW_LSTICK ? "Left stick: ON" : "Right stick: ON");
+            break;
+        }
         if (repeat || r < 0 || r >= ctl.n) break;
         for (int g = 0; g < ctl.n; g++) /* whoever had our default gets our current one */
             if (g != r && ctl.bind[g] == ctl.fn[r].def && ctl_groups_overlap(r, g)) ctl.bind[g] = ctl.bind[r];
@@ -286,7 +366,30 @@ BM_FN void ctl_screen_action(int a, int repeat)
     case BM_A:
         if (repeat) break;
         r = ctl.rows[ctl.sel];
-        if (r == CTL_MAXF) { ctl_defaults(); ctl_save(); ctl_say("All controls back to default"); break; }
+        if (r == CTL_MAXF) {
+            Uint32 now = SDL_GetTicks();
+            if (!ctl.confirm_t || now - ctl.confirm_t >= 4000) { /* first A: ask */
+                ctl.confirm_t = now ? now : 1;
+                ctl_say("Sure? A again = reset ALL, other key = cancel");
+                break;
+            }
+            ctl.confirm_t = 0;
+            ctl_defaults();
+            ctl.ls_off = ctl.rs_off = 0;
+            ctl_build_rows();
+            ctl_save();
+            ctl_say("All controls back to default");
+            break;
+        }
+        if (r == CTL_ROW_LSTICK || r == CTL_ROW_RSTICK) { /* A = on / off */
+            int *o = r == CTL_ROW_LSTICK ? &ctl.ls_off : &ctl.rs_off;
+            *o = !*o;
+            ctl_build_rows(); /* its rows appear / go */
+            ctl_save();
+            ctl_say(r == CTL_ROW_LSTICK ? (*o ? "Left stick: OFF (does nothing)" : "Left stick: ON")
+                                        : (*o ? "Right stick: OFF (does nothing)" : "Right stick: ON"));
+            break;
+        }
         if (r < 0) break;
         ctl.cap = 1;
         ctl.cap_f = r;
@@ -302,7 +405,7 @@ BM_FN void ctl_screen_action(int a, int repeat)
 /* Call on every logical button press (a = BM_*), repeat = 1 for auto-repeats of a held button. */
 BM_FN int ctl_press(int a, int repeat)
 {
-    if (a < 0 || a >= CTL_NBTN) return CTL_PASS; /* volume keys: always the app's */
+    if (!ctl_bindable(a)) return CTL_PASS; /* volume keys: always the app's */
     unsigned bit = CTL_BIT(a);
     if (!repeat) {
         if (!ctl.held) ctl.used = 0; /* a fresh press */
@@ -321,11 +424,11 @@ BM_FN int ctl_press(int a, int repeat)
         return CTL_EAT;
     }
     if (ctl.eat & bit) return CTL_EAT;
-    if (!repeat && ctl.held == CTL_RESET) { /* the way out of any mapping */
-        ctl_defaults();
-        ctl_save();
+    if (!repeat && ctl.held == CTL_RESET) { /* the way out of any mapping: held 2 s (ctl_poll) */
+        ctl.reset_t = SDL_GetTicks();
+        if (!ctl.reset_t) ctl.reset_t = 1;
         ctl.used |= ctl.held;
-        ctl_say("Controls reset to default");
+        ctl_say("Keep holding 2 s to reset ALL controls...");
         return CTL_EAT;
     }
     if (!repeat && ctl_popcnt(ctl.held) >= 2) {
@@ -354,7 +457,7 @@ BM_FN int ctl_press(int a, int repeat)
 /* Call on every logical button release. */
 BM_FN int ctl_release(int a)
 {
-    if (a < 0 || a >= CTL_NBTN) return CTL_PASS;
+    if (!ctl_bindable(a)) return CTL_PASS;
     unsigned bit = CTL_BIT(a);
     int was_def = !!(ctl.defer & bit), was_used = !!(ctl.used & bit), was_eat = !!(ctl.eat & bit);
     ctl.held &= ~bit;
@@ -376,7 +479,20 @@ BM_FN int ctl_release(int a)
 }
 
 /* Is button a held right now (as the Controls code saw it)? */
-BM_FN int ctl_held(int a) { return a >= 0 && a < CTL_NBTN && (ctl.held & CTL_BIT(a)); }
+BM_FN int ctl_held(int a) { return ctl_bindable(a) && (ctl.held & CTL_BIT(a)); }
+
+/* Call every frame: finishes the reset combo once it has been held CTL_RESET_MS. */
+BM_FN void ctl_poll(void)
+{
+    if (!ctl.reset_t) return;
+    if (ctl.held != CTL_RESET) { ctl.reset_t = 0; return; } /* let go early: nothing happens */
+    if (SDL_GetTicks() - ctl.reset_t < CTL_RESET_MS) return;
+    ctl.reset_t = 0;
+    ctl_defaults();
+    ctl.ls_off = ctl.rs_off = 0;
+    ctl_save();
+    ctl_say("Controls reset to default");
+}
 
 /* After the app lost track of the buttons (screen change, focus...): forget every held one. */
 BM_FN void ctl_reset_held(void) { ctl.held = ctl.used = ctl.defer = 0; }
@@ -420,12 +536,32 @@ BM_FN int ctl_draw(uint32_t *fb, int w, int h, ctl_text_fn text, ctl_textw_fn te
         }
         if (i == ctl.sel) ctl_rect(fb, w, h, 8, y, w - 16, rh - 2, sel);
         if (r == CTL_MAXF) {
-            text(24, y + 6, 16, warn, "Reset all to default   (or hold RIGHT + B + A)");
+            text(24, y + 6, 16, warn, ctl.confirm_t && now - ctl.confirm_t < 4000
+                                          ? "Press A again to reset ALL controls"
+                                          : "Reset all  (or hold RIGHT + Y + B + A 2 s)");
             continue;
         }
-        text(24, y + 6, 16, fg, ctl.fn[r].label);
+        if (r == CTL_ROW_LSTICK || r == CTL_ROW_RSTICK) {
+            int off = r == CTL_ROW_LSTICK ? ctl.ls_off : ctl.rs_off;
+            text(24, y + 6, 16, fg, r == CTL_ROW_LSTICK ? "Left stick" : "Right stick");
+            const char *v = off ? "OFF" : "ON";
+            text(w - 24 - text_w(15, v), y + 7, 15, off ? 0xFFFF5A5Au : 0xFF4CD964u, v); /* red / green */
+            continue;
+        }
         const char *v = ctl_str(r);
-        text(w - 24 - text_w(15, v), y + 7, 15, ctl.bind[r] == ctl.fn[r].def ? dim : accent, v);
+        uint32_t vcol = ctl.bind[r] == ctl.fn[r].def ? dim : accent;
+        int lw = text_w(16, ctl.fn[r].label), vw = text_w(15, v), room = w - 48 - 24; /* 24 = gap */
+        if (!ctl.marquee || lw + vw <= room) {
+            text(24, y + 6, 16, fg, ctl.fn[r].label);
+            text(w - 24 - vw, y + 7, 15, vcol, v);
+        } else { /* too long together: each keeps its share, cut at its edge; the selected row scrolls */
+            int vmax = vw;
+            if (vmax > room - lw) vmax = room - lw;
+            if (vmax < room / 2) vmax = room / 2 < vw ? room / 2 : vw;
+            int lmax = room - vmax;
+            ctl.marquee(24, y + 6, 16, fg, ctl.fn[r].label, lmax, i == ctl.sel);
+            ctl.marquee(w - 24 - vmax, y + 7, 15, vcol, v, vmax, i == ctl.sel);
+        }
     }
     /* scroll marks */
     if (ctl.top > 0) text(w - 20, y0 - 6, 12, dim, "^");

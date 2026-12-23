@@ -235,6 +235,10 @@ static void handle_text(owrx *o, const char *text)
         pthread_mutex_lock(&o->lock);
         snprintf(o->info.receiver_name, sizeof o->info.receiver_name, "%s", json_str(v, "receiver_name", ""));
         pthread_mutex_unlock(&o->lock);
+    } else if (!strcmp(type, "clients") && v && v->t == J_NUM) { /* sent to everyone when the count changes */
+        pthread_mutex_lock(&o->lock);
+        o->info.clients = (int)v->num;
+        pthread_mutex_unlock(&o->lock);
     } else if (!strcmp(type, "smeter") && v && v->t == J_NUM) {
         o->smeter = v->num > 0 ? (float)(10.0 * log10(v->num)) : -150.0f;
     } else if (!strcmp(type, "backoff")) {

@@ -420,6 +420,7 @@ struct rtl {
     double spy_cmin, spy_cmax;   /* allowed I/Q centre (Hz); 0/0 = unknown */
     double spy_fmin, spy_fmax;   /* the device's tuning range (Hz) */
     int spy_control;             /* this client may move the device */
+    int spy_control_changes;     /* counts gains / losses of control during a session (rtl_spy_control) */
     /* SpyServer, the Kiwi / OpenWebRX way: the waterfall is the server's own FFT of its whole
      * band (center_hz / cur_rate = that window, as the dongle's), and the sound comes from a
      * narrow I/Q stream around the dial (spy_iq_center / spy_iq_rate) */
@@ -1395,7 +1396,25 @@ static int spy_read(rtl *r, int fd, void *buf, size_t n, int idle_ms)
 static void spy_sync(rtl *r, const uint32_t *s)
 {
     pthread_mutex_lock(&r->lock);
+    int was = r->spy_control;
     r->spy_control = s[0] != 0;
+    uint32_t fake[9];
+    if (getenv("SDR_SPY_NOCTL") && s[2]) { /* (dev aid: act as a second listener - the window a server
+                                            * gives then: its band around the device's centre) */
+        memcpy(fake, s, sizeof fake);
+        double half = (r->cur_rate - r->spy_iq_rate) / 2.0;
+        if (half < 0) half = 0;
+        fake[5] = (uint32_t)(s[2] - half);
+        fake[6] = (uint32_t)(s[2] + half);
+        fake[7] = fake[8] = s[2];
+        s = fake;
+        r->spy_control = 0;
+    }
+    if (r->dsp && was != r->spy_control) { /* mid-session: another listener took or gave back the device */
+        r->spy_control_changes++;
+        fprintf(stderr, "[spy] control %s: %s\n", r->spy_control ? "GAINED" : "LOST",
+                r->spy_control ? "this client can tune the whole device now" : "another listener moves the device; tuning only inside its window");
+    }
     double ir = r->spy_iq_rate, fr = r->cur_rate;
     if (s[6] > 0 && s[6] >= s[5]) { r->spy_cmin = s[5]; r->spy_cmax = s[6]; }
     else if (r->spy_fmax > 0) { r->spy_cmin = r->spy_fmin + ir / 2; r->spy_cmax = r->spy_fmax - ir / 2; }
@@ -1796,6 +1815,39 @@ int rtl_spy_range(rtl *r, double *lo, double *hi)
     return ok;
 }
 
+/* 1 = this client may move the SpyServer's device, 0 = only inside the owner's window,
+ * -1 = not a SpyServer / not connected yet. *changes (may be NULL) counts mid-session flips. */
+int rtl_spy_control(rtl *r, int *changes)
+{
+    pthread_mutex_lock(&r->lock);
+    if (getenv("SDR_SPY_NOCTL_FOR") && r->spy && r->spy_cmax > 0 && !r->spy_control) {
+        /* dev aid with SDR_SPY_NOCTL: after N s "the other listener leaves" - control comes back */
+        static time_t t0;
+        if (!t0) t0 = time(NULL);
+        if (time(NULL) - t0 > atoi(getenv("SDR_SPY_NOCTL_FOR"))) {
+            r->spy_control = 1;
+            r->spy_control_changes++;
+            fprintf(stderr, "[spy] control GAINED (dev aid): the other listener left\n");
+        }
+    }
+    if (getenv("SDR_SPY_FLIP_AT") && r->spy && r->spy_cmax > 0) {
+        /* dev aid: replay H log 2026-12-22 - at N s another listener comes and goes at once
+         * ("control LOST" + "control GAINED" back to back): two changes, control stays here */
+        static time_t t1;
+        static int done;
+        if (!t1) t1 = time(NULL);
+        if (!done && time(NULL) - t1 > atoi(getenv("SDR_SPY_FLIP_AT"))) {
+            done = 1;
+            r->spy_control_changes += 2;
+            fprintf(stderr, "[spy] control LOST + GAINED (dev aid replay)\n");
+        }
+    }
+    int v = r->spy && r->spy_cmax > 0 ? r->spy_control : -1;
+    if (changes) *changes = r->spy_control_changes;
+    pthread_mutex_unlock(&r->lock);
+    return v;
+}
+
 static void *worker(void *arg)
 {
     rtl *r = arg;
@@ -1825,6 +1877,7 @@ void rtl_start(rtl *r, const char *src)
     r->spy = !strncmp(r->src, "spy:", 4);
     r->spy_cmin = r->spy_cmax = r->spy_fmin = r->spy_fmax = 0;
     r->spy_control = 0;
+    r->spy_control_changes = 0;
     r->stop = 0;
     r->restart = 0;
     set_state(r, KIWI_CONNECTING, "");

@@ -31,6 +31,13 @@ press is still written to log.txt as "joy button N down"). Mapping lives in
 | Select + Start| BTN 6+7   |                | Exit app |
 | Select + Left / Right | BTN 6+HAT |          | Squelch level down / up (hold repeats) |
 | Select + Up / Down    | BTN 6+HAT |          | Noise filter level up / down (hold repeats) |
+| Left stick (radio screen) | AXIS 0/1 |       | RG35XX H only: own buttons L-STICK LEFT/RIGHT = tune, UP/DOWN = tuning step (remappable); in menus and lists it moves like the D-pad. D-pad combos (e.g. Up + X + Y) stay on the D-pad |
+| Right + Y + B + A (hold 2 s) | | | Reset ALL controls to default (anywhere; the Controls page "Reset all" row asks: A twice) |
+| Settings > Controls, JOYSTICKS section | | | RG35XX H only (after RADIO: MODE AND SOUND): "Left stick ON/OFF" + its rows, "Right stick ON/OFF" + its rows (A toggles, Y = ON). OFF = that stick does nothing anywhere and its rows / help lines are hidden. Saved in controls.cfg (left_stick= / right_stick=) |
+| Right stick Up / Down    | AXIS 3 |          | RG35XX H only: noise filter level up / down (hold repeats, radio screen; remappable in Settings > Controls as R-STICK UP/DOWN) |
+| Right stick Left / Right | AXIS 2 |          | RG35XX H only: squelch level down / up (hold repeats, radio screen; remappable as R-STICK LEFT/RIGHT; ignored while the screen is off) |
+| Press the left stick (L3)  | BTN 9  | `BM_L3` | RG35XX H only: world clock open / close (remappable in Settings > Controls > JOYSTICKS as L-STICK PRESS; SELECT + L2 still works). Off with "Left stick OFF". Wakes the screen when it is off |
+| Press the right stick (R3) | BTN 12 | `BM_R3` | RG35XX H only: song recognition open / close, also while the song page is open (remappable as R-STICK PRESS; SELECT + R2 still works). Off with "Right stick OFF". Wakes the screen when it is off |
 | Select + X    | BTN 6+3   |                | Big / normal captions (speech to text; only while captions are on) |
 | Select + A    | BTN 6+0   |                | ATS auto scan on/off (off at every start; see below) |
 | Select + R2   | BTN 6+R2  |                | Song recognition page on/off (Shazam; see below) - shown in place of spectrum + waterfall |
@@ -151,6 +158,19 @@ other way round. Log lines start with `[songid]`. PC test tool:
 receiver's band profile, sent 0.7 s after the last press and at most once per
 12 s (the server bans faster switching). Band changes never change the tuning
 step.
+
+**Shared SpyServer.** A SpyServer lets only one listener (usually the first
+one connected) move its radio. Everyone else can tune only inside the slice
+that listener has on (about 2.7 MHz wide, e.g. 12.83-15.57 MHz). The app shows
+a "SHARED SPYSERVER - TUNING ONLY x - y MHZ" panel (even with pop-ups off) when
+you connect in that state, when L1/R1, Left/Right, ATS or a favourite tries to
+leave the slice, and when control is lost. L1/R1 only go to bands inside
+the slice. A band outside it is refused and the mode is kept (it used to set
+the band's mode, e.g. USB, while the dial stayed in the FM slice, so WFM was
+lost). When the other listener leaves, "you can tune all bands now" is shown.
+Log lines: `[spy] ... tunes inside the owner's window`, `[spy] blocked: ...`,
+`[spy] control LOST/GAINED`. Dev aid: `SDR_SPY_NOCTL=1` acts as a second
+listener.
 
 **Squelch (SQL).** Works in AM, LSB, USB and NFM; in other modes the level is
 kept but greyed out. Off (SQL 0) at start. The signal must beat this level (dBm)

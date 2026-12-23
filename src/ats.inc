@@ -800,6 +800,7 @@ static void ats_adv_step(void)
     ats_adv_cancel();
     if (!scan) {
         show_toast(d > 0 ? "ATS: no more stations above" : "ATS: no more stations below");
+        spy_blocked(); /* (a shared SpyServer: its window ends here - the panel says so) */
         return;
     }
     ats_dir = -d; /* the scan turns round and works its way back, station by station */

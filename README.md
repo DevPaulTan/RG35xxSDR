@@ -21,13 +21,14 @@ Updating from an older version: copy the new files over the old ones. Your favou
 
 ## What it does
 
-- **Online receivers:** browse and connect to public **KiwiSDR** (HF 0-30 MHz), **OpenWebRX** and **Airspy SpyServer** receivers (HF, VHF, UHF) around the world. Lists are sorted by country or distance.
+- **Online receivers:** browse and connect to public **KiwiSDR** (HF 0-30 MHz), **OpenWebRX** and **Airspy SpyServer** receivers (HF, VHF, UHF) around the world. The KiwiSDR list combines several directories with duplicates removed. Lists are sorted by country or distance.
 - **Your own dongle:** plug an **RTL-SDR** into the USB-C port. No setup or driver install needed.
 - **Modes:** AM, SAM, LSB, USB, CW, NFM, WFM. FM stereo on the dongle and on OpenWebRX+.
 - **Spectrum and waterfall** with zoom, band pages and a tuning needle.
 - **Favourites** for both receivers and individual stations.
 - **Smart features** that do the tuning work for you (below).
-- **Extras:** Morse (CW) decoder, SSTV picture decoder, song recognition, world clock and map, sleep timer, screen-off listening, Bluetooth headphones (AirPods controls included).
+- **Listener count:** the bottom bar shows how many people are on the receiver. Green = you control the tuning, orange = a shared SpyServer where someone else does.
+- **Extras:** Morse (CW) decoder, SSTV picture decoder, song recognition, world clock and map, sleep timer, screen-off timer and screen-off listening, Bluetooth headphones (AirPods controls included), and a live monitor to see and control the app from a PC or phone browser.
 
 ## Smart features
 
@@ -58,6 +59,8 @@ Press **Y**. With AMS on, the band you're in sets the mode and the tuning step:
 - 20 m amateur: USB with 1 kHz steps
 
 It switches when you tune from one band into another, when you change band and when you connect to a receiver. Inside a band it leaves your own choice alone. The **AMS** badge flashes when it changes something.
+
+The band plan follows the receiver's region. For example, Japanese FM (76-95 MHz) is WFM, wireless-microphone bands in Asia-Pacific are NFM, and amateur FM and SSB sub-bands get their own modes.
 
 ATS and AMS are off at first. Whatever you set is remembered the next time you start the app.
 
@@ -118,7 +121,7 @@ Only the V4 Lite has been tested on a real device so far. If your dongle works, 
 
 ## How to use
 
-1. **Start:** the app opens on the last receiver you used. The first time, press **START** and pick a receiver list under **Online**, or your dongle under **Local**.
+1. **Start:** the app opens on the START menu. Pick a favourite, a receiver list under **Online**, or your dongle under **Local**. **Left / Right** fold and unfold the sections.
 2. **Tune:** **Left / Right** move the dial and **Up / Down** change the step size. **L1 / R1** jump between bands. **L2 / R2** zoom the waterfall.
 3. **Mode and filter:** **B** changes the mode, **A** the filter width. Or turn on **AMS** (Y) and let the band decide.
 4. **Find stations:** turn on **ATS** (Select + A) and use Left / Right to hop between them.
@@ -132,8 +135,18 @@ Only the V4 Lite has been tested on a real device so far. If your dongle works, 
 
 - **See them:** START > **Controls help** lists every button and combo, and always shows your current setup.
 - **Change them:** **Settings > Controls**. Pick a function, press **A**, then hold the new button or up to **3 buttons together**. Press **Y** to put one function back to default. Changed bindings are shown in blue, defaults in grey.
-- **Reset everything:** if you get lost, hold **Right + B + A** together. All controls go back to default.
+- **Reset everything:** if you get lost, hold **Right + Y + B + A** together for 2 seconds. All controls go back to default.
 - **Button layout:** Settings > **Buttons (all apps)** picks the RG35XX Plus or H layout. Auto detects it.
+- **RG35XX H sticks:** the left stick tunes and changes the step, and the right stick sets squelch and noise reduction. Pressing the left stick (L3) opens the world clock, and pressing the right stick (R3) opens song recognition. All of these can be remapped, or a stick can be turned off, in the **Joysticks** section of Settings > Controls.
+
+## Live monitor and SSH (optional)
+
+Both are off by default and are found in **Settings > Debugging**.
+
+- **Live monitor:** open the address shown (`http://<device IP>:8090`) in a browser on the same Wi-Fi and enter the PIN. You see the screen, can press every button and combo, use every feature from a panel, read the log and hear the sound. On a phone it has a handheld-style landscape view.
+- **SSH server:** log in with a key only (no passwords). **How to connect from a PC** on the same page walks you through it. If the firmware already uses port 22, the app uses 2222.
+
+Use them only on a network you trust.
 
 The full default list is in **[BUTTONS.md](BUTTONS.md)**.
 
@@ -155,7 +168,9 @@ The **English (ATC v1)** caption model is trained for air-traffic-control radio.
 
 ## Please be kind to receiver owners
 
-Public KiwiSDR, OpenWebRX and SpyServer receivers are run by volunteers and have only a few listener slots. Disconnect when you're done. On an OpenWebRX receiver, changing the band changes it for everyone listening.
+Public KiwiSDR, OpenWebRX and SpyServer receivers are run by volunteers and have only a few listener slots. Disconnect when you're done. On an OpenWebRX receiver, changing the band changes it for everyone listening. On a shared SpyServer the app shows the window you may tune in and doesn't fight the owner's tuning.
+
+Rules on what you may listen to differ between countries. Please follow your local regulations.
 
 ## Licence
 

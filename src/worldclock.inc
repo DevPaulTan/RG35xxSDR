@@ -398,7 +398,10 @@ static void draw_worldclock(void)
     if (km >= 0) snprintf(foot, sizeof foot, "DISTANCE %.0f KM  (%.0f MI)", km, km / 1.609344);
     else snprintf(foot, sizeof foot, "%s", have_me ? "" : "YOUR LOCATION UNKNOWN (NEEDS INTERNET)");
     text(12, BAR_Y - 14, 1, C_DIM, foot);
-    const char *cl = "SELECT + L2  CLOSE";
+    char cl[96]; /* the keys as mapped now (Settings > Controls); the stick press on the H */
+    if (!ctl_row_hidden(FN_LS_WCLOCK) && ctl.bind[FN_LS_WCLOCK])
+        snprintf(cl, sizeof cl, "%s OR %s  CLOSE", ctl_str(FN_WCLOCK), ctl_str(FN_LS_WCLOCK));
+    else snprintf(cl, sizeof cl, "%s  CLOSE", ctl_str(FN_WCLOCK));
     text(W - 12 - text_w(cl, 1), BAR_Y - 14, 1, C_DIM, cl);
 }
 
@@ -406,5 +409,10 @@ static void worldclock_toggle(void)
 {
     wc_open = !wc_open;
     if (wc_open) { wc_rx_t = 0; song_open = 0; } /* look the receiver's zone up again now; one page at a time */
-    show_toast(wc_open ? "World clock  (SELECT + L2 closes)" : "World clock off");
+    if (!wc_open) { show_toast("World clock off"); return; }
+    char m[128]; /* the keys as mapped now (Settings > Controls), the stick press too on the H */
+    if (!ctl_row_hidden(FN_LS_WCLOCK) && ctl.bind[FN_LS_WCLOCK])
+        snprintf(m, sizeof m, "World clock  (%s or %s closes)", ctl_str(FN_WCLOCK), ctl_str(FN_LS_WCLOCK));
+    else snprintf(m, sizeof m, "World clock  (%s closes)", ctl_str(FN_WCLOCK));
+    show_toast(m);
 }

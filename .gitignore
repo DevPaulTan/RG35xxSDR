@@ -7,9 +7,13 @@ dist/
 # personal runtime data and logs - never commit
 *.log
 log.txt
-settings.cfg
+settings.cfg*
 controls.cfg
 buttons.cfg
+/servers.txt
+stations.txt
+# dev screenshots (README pictures are added with git add -f)
+screenshots/*
 progress.txt
 data/
 downloads/

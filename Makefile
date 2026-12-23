@@ -18,6 +18,10 @@ all: pc rg
 pc: build/pc/rg35xx-sdr
 rg: build/rg/rg35xx-sdr
 
+# live monitor page (remote.c): edit tools/monitor.html
+src/monitor_page.h: tools/monitor.html tools/make_monitor_page.py
+	python3 tools/make_monitor_page.py
+
 build/pc/rg35xx-sdr: $(SRC) $(HDR)
 	@mkdir -p $(dir $@)
 	gcc $(CFLAGS) -o $@ $(SRC) $(LIBS)

@@ -47,6 +47,8 @@ struct kiwi {
     double max_khz;
     double version;
     int wf_cal;
+    time_t users_asked;  /* last SET GET_USERS */
+    int users, rx_chans; /* from MSG user_cb / rx_chans; -1 = not known yet */
     double audio_rate;
     float smeter;
     int cw_centered; /* server's CW passbands are centred on 0 and it adds the pitch itself */
@@ -140,6 +142,21 @@ static void send_wf_locked(kiwi *k)
 }
 
 /* Parses "MSG k=v k=v ..." and handles keys relevant to this connection. */
+/* user_cb: a JSON array, one {...} per receiver channel: a free one is just {"i":2}, one in use
+ * has "n" (name), "f" (frequency) ... (seen live on sdr.k1vl.com 2026-12-22). Counts those in use. */
+static int kiwi_count_users(const char *json)
+{
+    int n = 0;
+    for (const char *p = json; (p = strchr(p, '{')); ) {
+        const char *e = strchr(p, '}');
+        if (!e) break;
+        const char *f = strstr(p, "\"f\":");
+        if (f && f < e) n++;
+        p = e + 1;
+    }
+    return n;
+}
+
 static void handle_msg(kiwi *k, ws_conn *c, int is_snd, char *text)
 {
     char *save = NULL;
@@ -194,6 +211,12 @@ static void handle_msg(kiwi *k, ws_conn *c, int is_snd, char *text)
                 pthread_mutex_unlock(&k->lock);
                 if (getenv("KIWI_DEBUG")) fprintf(stderr, "[SND] cw passband lo=%d -> %s CW\n", lo, lo < 0 ? "centred" : "old-style");
             }
+        } else if (!strcmp(tok, "rx_chans")) {
+            k->rx_chans = atoi(val);
+        } else if (!strcmp(tok, "user_cb")) {
+            url_decode(val);
+            if (getenv("KIWI_DEBUG")) fprintf(stderr, "[users] user_cb %.600s\n", val);
+            k->users = kiwi_count_users(val);
         } else if (!strcmp(tok, "wf_cal")) {
             k->wf_cal = atoi(val);
         } else if (is_snd && !strcmp(tok, "audio_rate")) {
@@ -384,6 +407,12 @@ static void *conn_thread(void *arg, int is_snd)
         if (now != last_keepalive && (is_snd ? k->snd_ready : k->wf_ready)) {
             ws_send_text(c, "SET keepalive");
             last_keepalive = now;
+            /* listeners, as the KiwiSDR's own page does: asked over this connection every
+             * 5 s, answered with MSG user_cb (the receiver never says it unasked) */
+            if (is_snd && now - k->users_asked >= 5) {
+                ws_send_text(c, "SET GET_USERS");
+                k->users_asked = now;
+            }
         }
     }
 
@@ -409,6 +438,7 @@ static void *wf_main(void *arg)
 kiwi *kiwi_create(const kiwi_callbacks *cb)
 {
     kiwi *k = calloc(1, sizeof *k);
+    k->users = k->rx_chans = -1;
     if (cb) k->cb = *cb;
     pthread_mutex_init(&k->lock, NULL);
     k->freq_khz = 7100;
@@ -441,6 +471,10 @@ void kiwi_start(kiwi *k, const char *host, int port, const char *ident)
     k->smeter = -127;
     k->cw_centered = 1; /* current firmware; corrected from load_cfg */
     k->tune_resent = 0;
+    /* listeners: the client is reused for every KiwiSDR - without this the last receiver's
+     * count/max showed until the new one answered; and ask at once, not up to 5 s later */
+    k->users = k->rx_chans = -1;
+    k->users_asked = 0;
     k->state = KIWI_IDLE;
     set_status(k, KIWI_CONNECTING, "Connecting to %s:%d", host, port);
     pthread_create(&k->snd_thr, NULL, snd_main, k);
@@ -531,6 +565,13 @@ kiwi_state kiwi_status(kiwi *k, char *msg, size_t msglen)
 }
 
 float kiwi_smeter_dbm(kiwi *k) { return k->smeter; }
+
+int kiwi_users(kiwi *k, int *max)
+{
+    if (!k) { if (max) *max = -1; return -1; }
+    if (max) *max = k->rx_chans;
+    return k->users;
+}
 
 double kiwi_max_khz(kiwi *k)
 {

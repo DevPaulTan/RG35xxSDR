@@ -105,8 +105,34 @@ void remote_ip(char *out, int n)
 #define RUN_DIR "/run/sdr-ssh" /* root-owned, not group/world writable: dropbear checks the whole path */
 static pid_t ssh_pid;
 static char ssh_msg[160];
+static int ssh_port = REMOTE_SSH_PORT;
 
 const char *remote_ssh_msg(void) { return ssh_msg; }
+int remote_ssh_port(void) { return ssh_port; }
+
+/* can a server listen on this TCP port now? (the RG35XX H's own firmware runs OpenSSH on 22:
+ * dropbear then died with "Address already in use" - H log 2026-12-22) */
+static int port_free(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 1; /* (can't tell: let dropbear try) */
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = { 0 };
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    int ok = bind(fd, (struct sockaddr *)&a, sizeof a) == 0;
+    close(fd);
+    return ok;
+}
+
+/* the port SSH runs on, or would run on if switched on now (for the how-to text) */
+int remote_ssh_port_guess(void)
+{
+    if (ssh_pid > 0) return ssh_port;
+    return port_free(REMOTE_SSH_PORT) ? REMOTE_SSH_PORT : REMOTE_SSH_PORT_ALT;
+}
 
 int remote_ssh_keys(void)
 {
@@ -193,8 +219,21 @@ int remote_ssh_set(int on)
         if (rc != 0 || copy_file(RUN_DIR "/host_key", card_key, 0600) != 0)
             fprintf(stderr, "[remote] host key: dropbearkey rc %d\n", rc);
     } else copy_file(card_key, RUN_DIR "/host_key", 0600);
+    /* port 22, or REMOTE_SSH_PORT_ALT when something else (the H's system OpenSSH) holds 22 */
+    ssh_port = REMOTE_SSH_PORT;
+    if (!port_free(REMOTE_SSH_PORT)) {
+        if (port_free(REMOTE_SSH_PORT_ALT)) {
+            fprintf(stderr, "[remote] port %d is taken (the system's own SSH server?): using port %d\n", REMOTE_SSH_PORT,
+                    REMOTE_SSH_PORT_ALT);
+            ssh_port = REMOTE_SSH_PORT_ALT;
+        } else {
+            snprintf(ssh_msg, sizeof ssh_msg, "SSH: ports %d and %d both busy", REMOTE_SSH_PORT, REMOTE_SSH_PORT_ALT);
+            fprintf(stderr, "[remote] %s\n", ssh_msg);
+            return -1;
+        }
+    }
     char port[16];
-    snprintf(port, sizeof port, "%d", REMOTE_SSH_PORT);
+    snprintf(port, sizeof port, "%d", ssh_port);
     char *a[] = { RUN_DIR "/bin/dropbear", "-F", "-p", port, /* log goes to stderr (= log.txt); password login is not built in */ "-r", RUN_DIR "/host_key",
                   "-D", RUN_DIR, "-P", RUN_DIR "/dropbear.pid", NULL };
     ssh_pid = spawn_args(a);
@@ -205,11 +244,11 @@ int remote_ssh_set(int on)
     }
     usleep(300000);
     if (!remote_ssh_running()) {
-        snprintf(ssh_msg, sizeof ssh_msg, "SSH server could not start (port %d busy?)", REMOTE_SSH_PORT);
+        snprintf(ssh_msg, sizeof ssh_msg, "SSH server could not start (see log.txt)");
         return -1;
     }
     ssh_msg[0] = 0;
-    fprintf(stderr, "[remote] ssh server running on port %d (pid %d, %d key(s))\n", REMOTE_SSH_PORT, (int)ssh_pid,
+    fprintf(stderr, "[remote] ssh server running on port %d (pid %d, %d key(s))\n", ssh_port, (int)ssh_pid,
             remote_ssh_keys());
     return 0;
 }
@@ -332,11 +371,90 @@ void remote_set_state(const char *json)
 
 int remote_restart_requested(void) { return restart_req; }
 
+/* ------------------------------------------------------------------ live monitor sound
+ * The radio sound as heard (before the device volume: the page has its own), copied by
+ * the audio thread into a ring; each /audio listener streams it from its own position.
+ * Stream format: repeated [uint32 rate][uint32 frames] + frames x (int16 L, int16 R), LE. */
+
+#define AU_CAP (48000 * 2) /* frames: 2 s at 48 kHz */
+static int16_t au_ring[AU_CAP * 2];
+static uint64_t au_w;     /* frames written so far */
+static int au_rate;
+static pthread_mutex_t au_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t au_cv = PTHREAD_COND_INITIALIZER;
+static volatile int au_listeners;
+
+int remote_audio_listeners(void) { return au_listeners; }
+
+void remote_audio_push(const int16_t *lr, int frames, int rate)
+{
+    if (!au_listeners || frames <= 0) return;
+    pthread_mutex_lock(&au_mu);
+    if (rate != au_rate) au_rate = rate;
+    for (int i = 0; i < frames; i++) {
+        size_t k = (size_t)((au_w + (uint64_t)i) % AU_CAP) * 2;
+        au_ring[k] = lr[2 * i];
+        au_ring[k + 1] = lr[2 * i + 1];
+    }
+    au_w += (uint64_t)frames;
+    pthread_cond_broadcast(&au_cv);
+    pthread_mutex_unlock(&au_mu);
+}
+
+static volatile int web_on;
+
+static int send_all(int fd, const void *buf, size_t n);
+
+/* one listener: streams until the page closes it or the monitor is switched off */
+static void serve_audio(int fd)
+{
+    struct timeval tv = { 5, 0 }; /* a stalled browser must not hold the thread for ever */
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    static const char hdr[] = "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
+                              "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    if (send_all(fd, hdr, sizeof hdr - 1)) return;
+    int n = __sync_add_and_fetch(&au_listeners, 1);
+    fprintf(stderr, "[remote] sound listener connected (%d listening)\n", n);
+    pthread_mutex_lock(&au_mu);
+    uint64_t pos = au_w;
+    pthread_mutex_unlock(&au_mu);
+    static __thread int16_t out[4096 * 2 + 4];
+    long sent = 0;
+    while (web_on) {
+        pthread_mutex_lock(&au_mu);
+        if (au_w == pos) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 300000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&au_cv, &au_mu, &ts);
+        }
+        uint64_t w = au_w;
+        if (w - pos > (uint64_t)AU_CAP / 2) pos = w - (uint64_t)(au_rate > 0 ? au_rate / 5 : 2400); /* fell behind: catch up */
+        int nf = (int)(w - pos);
+        if (nf > 4096) nf = 4096;
+        uint32_t rate = (uint32_t)au_rate;
+        for (int i = 0; i < nf; i++) {
+            size_t k = (size_t)((pos + (uint64_t)i) % AU_CAP) * 2;
+            out[4 + 2 * i] = au_ring[k];
+            out[4 + 2 * i + 1] = au_ring[k + 1];
+        }
+        pthread_mutex_unlock(&au_mu);
+        if (nf <= 0) continue;
+        pos += (uint64_t)nf;
+        uint32_t h[2] = { rate, (uint32_t)nf };
+        memcpy(out, h, 8);
+        if (send_all(fd, out, 8 + (size_t)nf * 4)) break;
+        sent += nf;
+    }
+    n = __sync_sub_and_fetch(&au_listeners, 1);
+    fprintf(stderr, "[remote] sound listener left after %.0f s (%d listening)\n", au_rate > 0 ? (double)sent / au_rate : 0.0, n);
+}
+
 /* ------------------------------------------------------------------ web server */
 
 static int web_fd = -1;
 static pthread_t web_thr;
-static volatile int web_on;
 static char web_pin[16];
 static volatile int web_clients;
 
@@ -392,48 +510,7 @@ static int query_get(const char *q, const char *key, char *out, int n)
     return 0;
 }
 
-static const char page_html[] =
-"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-"<title>RG35XX SDR - live</title><style>"
-":root{--bg:#0b0f17;--panel:#141b28;--line:#2a3550;--txt:#c9d4e8;--dim:#7d8aa6;--acc:#ffb347;--ok:#5fd38d}"
-"body{margin:0;background:var(--bg);color:var(--txt);font:14px system-ui,sans-serif}"
-"main{max-width:1100px;margin:0 auto;padding:12px 16px;display:grid;gap:14px;grid-template-columns:minmax(0,640px) minmax(0,1fr)}"
-"@media(max-width:900px){main{grid-template-columns:1fr}}"
-"h1{font-size:15px;margin:0 0 8px;color:var(--dim);font-weight:600;letter-spacing:.05em}"
-".panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}"
-"#scr{width:100%;aspect-ratio:4/3;image-rendering:pixelated;background:#000;border-radius:4px;display:block}"
-".pad{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-top:10px}"
-"button{background:#1c2638;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:9px 0;font:600 13px system-ui;cursor:pointer}"
-"button:active{background:var(--acc);color:#000}"
-"#log{height:420px;overflow:auto;white-space:pre-wrap;font:12px ui-monospace,Consolas,monospace;margin:0;color:#aab6cc}"
-"#st{font:12px ui-monospace,Consolas,monospace;color:var(--ok);min-height:1.2em;margin:6px 0 0;word-break:break-all}"
-".row{display:flex;gap:8px;align-items:center;justify-content:space-between}"
-"#live{color:var(--ok);font-size:12px}</style></head><body><main>"
-"<section><div class=panel><div class=row><h1>SCREEN</h1><span id=live>live</span></div><img id=scr alt='device screen'>"
-"<div class=pad>"
-"<button data-b=l2>L2</button><button data-b=l1>L1</button><button data-b=up>&#9650;</button><button data-b=x>X</button><button data-b=r1>R1</button><button data-b=r2>R2</button>"
-"<button data-b=left>&#9664;</button><button data-b=down>&#9660;</button><button data-b=right>&#9654;</button><button data-b=y>Y</button><button data-b=a>A</button><button data-b=b>B</button>"
-"<button data-b=select>SELECT</button><button data-b=start>START</button><button data-b=menu>MENU</button><button data-b=voldn>VOL-</button><button data-b=volup>VOL+</button><button id=rs>RESTART</button>"
-"</div><div id=st></div></div></section>"
-"<section class=panel><h1>LOG</h1><pre id=log></pre></section></main><script>"
-"const pin=new URLSearchParams(location.search).get('pin')||'';const q='pin='+encodeURIComponent(pin);"
-"const img=document.getElementById('scr'),lg=document.getElementById('log'),st=document.getElementById('st'),lv=document.getElementById('live');"
-"let busy=false;function shot(){if(busy||document.hidden)return;busy=true;const n=new Image();"
-"n.onload=()=>{img.src=n.src;busy=false;lv.textContent='live';lv.style.color='var(--ok)'};"
-"n.onerror=()=>{busy=false;lv.textContent='offline';lv.style.color='var(--acc)'};n.src='/screen.png?'+q+'&t='+Date.now()}"
-"setInterval(shot,600);shot();"
-"function press(b){fetch('/press?'+q+'&b='+encodeURIComponent(b)).then(()=>setTimeout(shot,150))}"
-"document.querySelectorAll('[data-b]').forEach(e=>e.onclick=()=>press(e.dataset.b));"
-"document.getElementById('rs').onclick=()=>{if(confirm('Restart the SDR app?'))fetch('/restart?'+q)};"
-"const keys={ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',Enter:'a',Backspace:'b',a:'a',b:'b',x:'x',y:'y',"
-"q:'l1',e:'r1',1:'l2',3:'r2',Tab:'select',s:'start',m:'menu','-':'voldn','=':'volup'};"
-"addEventListener('keydown',ev=>{const b=keys[ev.key];if(b){ev.preventDefault();press(b)}});"
-"let off=-1;function logp(){fetch('/log?'+q+'&from='+(off<0?'tail':off)).then(r=>{off=+r.headers.get('X-Log-Size');return r.text()})"
-".then(t=>{if(!t)return;const end=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-20;lg.textContent+=t;"
-"if(lg.textContent.length>200000)lg.textContent=lg.textContent.slice(-150000);if(end)lg.scrollTop=lg.scrollHeight}).catch(()=>{})}"
-"setInterval(logp,1000);logp();"
-"setInterval(()=>fetch('/state?'+q).then(r=>r.text()).then(t=>st.textContent=t).catch(()=>{}),1000);"
-"</script></body></html>";
+#include "monitor_page.h" /* the page: tools/monitor.html (make regenerates it) */
 
 static void serve_log(int fd, const char *q)
 {
@@ -507,6 +584,8 @@ static void *client_thread(void *arg)
             reply(fd, "200 OK", "text/html; charset=utf-8", page_html, sizeof page_html - 1, NULL);
         } else if (!strcmp(target, "/screen.png")) {
             serve_screen(fd);
+        } else if (!strcmp(target, "/audio")) {
+            serve_audio(fd);
         } else if (!strcmp(target, "/state")) {
             char js[2048];
             pthread_mutex_lock(&mu);
@@ -547,7 +626,7 @@ static void *web_thread(void *arg)
         if (poll(&pf, 1, 300) <= 0) continue;
         int c = accept(web_fd, NULL, NULL);
         if (c < 0) continue;
-        if (web_clients >= 8) { close(c); continue; }
+        if (web_clients >= 12) { close(c); continue; } /* (a sound listener holds one for as long as it plays) */
         int one = 1;
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         __sync_fetch_and_add(&web_clients, 1);

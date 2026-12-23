@@ -3,7 +3,7 @@
  *
  * Copyright (c) 2026 Paul Tan (DevPaul). Licensed under the PolyForm Noncommercial
  * License 1.0.0 - see LICENSE and NOTICE. */
-#define APP_VERSION "1.1.0"
+#define APP_VERSION "1.2.0"
 
 #include <SDL.h>
 #include <ctype.h>
@@ -84,12 +84,17 @@ static uint32_t fb[W * H];
 
 /* ------------------------------------------------------------------ drawing */
 
+static int clip_l = 0, clip_r = W; /* horizontal clip for fill / text (text_marquee sets it) */
+
 static void fill(int x, int y, int w, int h, uint32_t c)
 {
+    if (x < clip_l) { w -= clip_l - x; x = clip_l; }
+    if (x + w > clip_r) w = clip_r - x;
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > W) w = W - x;
     if (y + h > H) h = H - y;
+    if (w <= 0 || h <= 0) return;
     for (int j = 0; j < h; j++) {
         uint32_t *p = fb + (y + j) * W + x;
         for (int i = 0; i < w; i++) p[i] = c;
@@ -137,6 +142,51 @@ static int text(int x, int y, int sc, uint32_t c, const char *s)
                 if (g[r] & (0x10 >> b)) fill(x + b * sc, y + r * sc, sc, sc, c);
     }
     return x;
+}
+
+/* Text that may be too long for its room (maxw pixels from x): it never draws past the room.
+ * animate = 1 (the highlighted row, the receiver name in the bar): a longer text scrolls
+ * right to left, waits, scrolls back, waits (ping-pong), so all of it can be read.
+ * animate = 0: just cut at the edge. Each text starts at its beginning when it appears. */
+#define MQ_SPEED 40   /* pixels per second */
+#define MQ_PAUSE 1500 /* ms at each end */
+static int text_marquee(int x, int y, int sc, uint32_t c, const char *s, int maxw, int animate)
+{
+    int tw = text_w(s, sc);
+    if (maxw <= 0) return x;
+    if (tw <= maxw) return text(x, y, sc, c, s);
+    int off = 0;
+    if (animate) {
+        static struct { uint32_t key; Uint32 t0, seen; } mq[24];
+        uint32_t key = 2166136261u ^ (uint32_t)(x * 7919 + y * 31);
+        for (const char *p = s; *p; p++) key = (key ^ (unsigned char)*p) * 16777619u;
+        Uint32 now = SDL_GetTicks();
+        int slot = -1, old = 0;
+        for (int i = 0; i < 24; i++) {
+            if (mq[i].key == key) { slot = i; break; }
+            if (mq[i].seen < mq[old].seen) old = i;
+        }
+        if (slot < 0 || now - mq[slot].seen > 400) { /* new (or back after a while): from the start */
+            if (slot < 0) slot = old;
+            mq[slot].key = key;
+            mq[slot].t0 = now;
+        }
+        mq[slot].seen = now;
+        int over = tw - maxw, run = over * 1000 / MQ_SPEED;
+        if (run < 1) run = 1;
+        Uint32 p = (now - mq[slot].t0) % (Uint32)(2 * (MQ_PAUSE + run));
+        if (p < MQ_PAUSE) off = 0;
+        else if (p < (Uint32)(MQ_PAUSE + run)) off = over * (int)(p - MQ_PAUSE) / run;
+        else if (p < (Uint32)(2 * MQ_PAUSE + run)) off = over;
+        else off = over - over * (int)(p - 2 * MQ_PAUSE - run) / run;
+    }
+    int l = clip_l, r = clip_r;
+    clip_l = x > l ? x : l;
+    clip_r = x + maxw < r ? x + maxw : r;
+    text(x - off, y, sc, c, s);
+    clip_l = l;
+    clip_r = r;
+    return x + maxw;
 }
 
 /* Text at scale num/den (e.g. 7/4 = 1.75x) with smoothed edges over a plain
@@ -248,7 +298,10 @@ static const band_def vhf_bands[] = {
     { "ISS VOICE",   145800000, M_NFM,  145790000,  145810000 }, /* space station downlink */
     { "MARINE 16",   156800000, M_NFM,  156000000,  157450000 }, /* marine distress / calling */
     { "MARINE WX",   162400000, M_NFM,  162400000,  162550000 }, /* weather radio (US/CA) */
-    { "MIL AIR",     243000000, M_AM,   225000000,  400000000 }, /* military aviation guard */
+    /* military aviation, AM, 25 kHz (NTIA: 225-328.6 and 335.4-399.9 MHz for NATO / allied
+     * military). Outside the Americas parts of it are other things - see ams_region below. */
+    { "MIL AIR",     243000000, M_AM,   225000000,  400000000 },
+    { "MIL GUARD",   243000000, M_AM,   242950000,  243050000 }, /* military aviation emergency */
     { "70CM HAM",    433500000, M_NFM,  430000000,  440000000 },
     { "ISM 433",     433920000, M_AM,   433050000,  434790000 }, /* car keys, weather sensors */
     { "PMR446",      446006250, M_NFM,  446000000,  446200000 }, /* licence-free walkie-talkies */
@@ -259,6 +312,30 @@ static const band_def vhf_bands[] = {
     { "23CM HAM",   1296000000, M_NFM, 1240000000, 1300000000 },
 };
 #define NVHF (int)(sizeof vhf_bands / sizeof vhf_bands[0])
+
+/* AMS only (Auto mode + step): regional FM broadcast outside the 87.5-108 MHz FM RADIO band.
+ * H log 2026-12-22, Japan SpyServer at 84.7 MHz: AMS said "not inside a known band" every
+ * time (Japan FM is 76-95 MHz). Not in the L1/R1 list: the dongle would get empty band pages. */
+/* Also the VHF/UHF gaps between the named bands: nearly all two-way radio there is NFM
+ * (taxis, utilities, police/fire, business radio, weather satellites); there AMS used to keep
+ * the old mode (AM from MIL AIR / AIRBAND). Named bands always win over these. */
+static const band_def ams_extra[] = {
+    { "FM RADIO", 70000000, M_WFM, 65800000, 74000000 }, /* OIRT (Eastern Europe) */
+    { "FM RADIO", 82000000, M_WFM, 76000000, 87500000 }, /* Japan 76-95, Brazil eFM / China 76-87.5 */
+    { "VHF LOW RADIO",    40000000, M_NFM,  29700000,  50000000 }, /* land mobile 30-50 MHz */
+    { "VHF RADIO",       137500000, M_NFM, 137000000, 144000000 }, /* weather satellites, land mobile */
+    { "VHF RADIO",       160000000, M_NFM, 148000000, 174000000 }, /* land mobile, marine, pagers */
+    { "VHF RADIO / MICS", 200000000, M_NFM, 174000000, 225000000 }, /* wireless mics (US 169-216), land mobile */
+    { "UHF RADIO",       410000000, M_NFM, 400000000, 430000000 }, /* land mobile, public safety, radiosondes */
+    { "UHF RADIO",       460000000, M_NFM, 440000000, 470000000 }, /* land mobile, business radio */
+    { "UHF 800-900 RADIO", 851000000, M_NFM, 806000000, 960000000 }, /* trunked land mobile */
+};
+static const band_def *ams_extra_at(long long f)
+{
+    for (int i = 0; i < (int)(sizeof ams_extra / sizeof ams_extra[0]); i++)
+        if (f >= ams_extra[i].lo && f < ams_extra[i].hi) return &ams_extra[i];
+    return NULL;
+}
 
 /* Band list for L1/R1: HF on KiwiSDR, HF + VHF/UHF on the local dongle. */
 static int is_rtl(void);
@@ -303,12 +380,15 @@ static struct {
     int autorc;         /* 1 = reconnect by itself when the receiver connection drops (Settings; off by default) */
     int rc_tries;       /* reconnect attempts: 1..3, RC_ALWAYS = keep trying */
     int toasts;         /* 1 = show pop-up (toast) messages (Settings; on by default; always logged) */
+    int vol_osd;        /* 1 = Settings > Volume overlay: the volume pill at the bottom (0 = "VOL nn" / MUTE in the bar) */
+    int scr_timer;      /* Settings > Screen off timer: index in scr_timer_s[] (0 = never, the default) */
     int fav_sort;       /* Favourites page order (X cycles, FS_*), saved as fav_sort= */
     int menu_local_shut, menu_online_shut; /* main menu sections collapsed (A on the heading); collapsed by default */
     int fav_stn_open, fav_rx_open; /* Favourites sections STATIONS / RECEIVERS expanded (collapsed by default) */
     int menu_fav_shut;  /* main menu FAVOURITES category collapsed (default) */
     int rtl_gain, rtl_rate, rtl_ppm; /* local dongle: gain in tenths of dB (-1 = auto), samples/s, ppm */
     int ssh_on;         /* Settings > SSH server (remote.c; off by default) */
+    int web_mute;       /* Debugging > mute the device while the live monitor page plays the sound */
     int web_on;         /* Settings > Live monitor web page (remote.c; off by default) */
     char remote_pin[8]; /* PIN for the live monitor (made once, saved) */
     volatile int nr; /* noise filter level 0 (off) .. NR_LEVELS-1 (Select+Up/Down; saved) */
@@ -335,6 +415,10 @@ static struct {
     server_def list[32];
     int nlist;
 } st;
+/* Settings > Screen off timer choices (seconds; 0 = never) */
+static const int scr_timer_s[] = { 0, 15, 30, 60, 180, 300 };
+#define SCR_TIMER_N ((int)(sizeof scr_timer_s / sizeof scr_timer_s[0]))
+static Uint32 last_input; /* last button press / stick move (screen off timer) */
 /* ATS (auto scan) on/off: off by default, remembered in settings.cfg as "ats" */
 static int ats_on;
 
@@ -361,7 +445,13 @@ static int bm_text_w(int size, const char *s)
     int sc = (size + 4) / 9;
     return text_w(s, sc < 1 ? 1 : sc);
 }
-static Uint32 vol_time; /* when the volume was last changed (shows "VOL nn") */
+static int bm_marquee(int x, int y, int size, uint32_t c, const char *s, int maxw, int animate)
+{
+    int sc = (size + 4) / 9;
+    return text_marquee(x, y, sc < 1 ? 1 : sc, c, s, maxw, animate);
+}
+static Uint32 vol_time;       /* when the volume (or mute) was last changed: shows the volume overlay */
+static Uint32 vol_limit_time; /* a VOL press at 0 / 100 that changed nothing */
 
 /* Clock: the device's own clock is unreliable (stock firmware shows 2022), so the
  * time shown comes from the internet and the time zone from the IP location. */
@@ -394,8 +484,18 @@ static int app_local_tm(struct tm *tm)
     }
     return 1;
 }
-static int pressed[A_COUNT];
-static Uint32 press_time[A_COUNT], repeat_time[A_COUNT];
+/* the right stick's four directions come after A_COUNT (controls.h CTL_RS_*; RG35XX H only) */
+#define A_RS_UP CTL_RS_UP
+#define A_RS_DOWN CTL_RS_DOWN
+#define A_RS_LEFT CTL_RS_LEFT
+#define A_RS_RIGHT CTL_RS_RIGHT
+#define A_LS_UP CTL_LS_UP /* left stick on the radio screen (elsewhere it is the D-pad) */
+#define A_LS_DOWN CTL_LS_DOWN
+#define A_LS_LEFT CTL_LS_LEFT
+#define A_LS_RIGHT CTL_LS_RIGHT
+#define A_ALL CTL_NALL
+static int pressed[A_ALL];
+static Uint32 press_time[A_ALL], repeat_time[A_ALL];
 
 /* ------------------------------------------------------------------ settings */
 
@@ -621,6 +721,7 @@ static void sql_calc(void)
     }
     for (int i = 1; i < NSQL; i++) sql_db[i] = (int)lround(st.sql_lo + (double)(st.sql_hi - st.sql_lo) * (i - 1) / (NSQL - 2));
 }
+static int rtl_rate_exp_was; /* experimental rate found in settings.cfg (reset to 2.048 at start), else 0 */
 static void load_settings(void)
 {
     sql_calc(); /* the normal range, also without a settings file */
@@ -641,6 +742,7 @@ static void load_settings(void)
     st.sstv_mode = -1;
     st.timesync = 1;
     st.toasts = 1;
+    st.vol_osd = 1;
     st.bt_sound = 1;
     st.ap_extras = 1;
     st.rtl_gain = RTL_GAIN_BY_BAND;
@@ -702,7 +804,13 @@ static void load_settings(void)
         else if (!strcmp(line, "stt_language")) snprintf(st.stt_lang, sizeof st.stt_lang, "%s", v);
         else if (!strcmp(line, "stt_large_text")) st.stt_large = atoi(v) != 0;
         else if (!strcmp(line, "auto_reconnect")) st.autorc = atoi(v) != 0;
+        else if (!strcmp(line, "screen_off_timer")) { /* seconds, 0 = never */
+            int s = atoi(v);
+            st.scr_timer = 0;
+            for (int i = 0; i < SCR_TIMER_N; i++) if (scr_timer_s[i] == s) st.scr_timer = i;
+        }
         else if (!strcmp(line, "popup_messages")) st.toasts = atoi(v) != 0;
+        else if (!strcmp(line, "volume_overlay")) st.vol_osd = atoi(v) != 0;
         else if (!strcmp(line, "fav_sort")) st.fav_sort = atoi(v);
         else if (!strcmp(line, "menu_local_collapsed")) st.menu_local_shut = atoi(v) != 0;
         else if (!strcmp(line, "menu_online_collapsed")) st.menu_online_shut = atoi(v) != 0;
@@ -714,6 +822,7 @@ static void load_settings(void)
         else if (!strcmp(line, "rtl_ppm")) st.rtl_ppm = atoi(v);
         else if (!strcmp(line, "ssh_server")) st.ssh_on = atoi(v) != 0;
         else if (!strcmp(line, "live_monitor")) st.web_on = atoi(v) != 0;
+        else if (!strcmp(line, "monitor_mutes_device")) st.web_mute = atoi(v) != 0;
         else if (!strcmp(line, "remote_pin")) snprintf(st.remote_pin, sizeof st.remote_pin, "%.4s", v);
         else if (!strcmp(line, "reconnect_retries")) st.rc_tries = !strcmp(v, "always") ? RC_ALWAYS : atoi(v);
         /* old btn_* lines from v0.1 are ignored: the mapping is now built in */
@@ -740,6 +849,13 @@ static void load_settings(void)
         int ok = 0;
         for (int i = 0; i < RTL_NRATES; i++) ok |= st.rtl_rate == rtl_rates[i];
         if (!ok) st.rtl_rate = 2048000;
+        /* an experimental rate (above 2.4 MS/s) is never carried into a new start: it made
+         * the audio choppy on every launch. It can still be picked again for this session. */
+        if (st.rtl_rate > RTL_RATE_STABLE_MAX) {
+            rtl_rate_exp_was = st.rtl_rate;
+            st.rtl_rate = 2048000;
+            fprintf(stderr, "[rtl] saved sample rate %d S/s is experimental - starting at 2048000 S/s\n", rtl_rate_exp_was);
+        }
     }
     /* (-1 = the old tuner-AGC step, removed: back to AUTO) */
     if (st.rtl_gain < 0 || st.rtl_gain > 500) st.rtl_gain = RTL_GAIN_BY_BAND;
@@ -794,8 +910,12 @@ static void save_settings(void)
                "# reconnect_retries = 1, 2, 3 or always\n"
                "auto_reconnect=%d\nreconnect_retries=%s\n",
             st.autorc, rt);
+    fprintf(f, "# Settings > Screen off timer: seconds without a button press, 0 = never\n"
+               "screen_off_timer=%d\n", scr_timer_s[st.scr_timer]);
     fprintf(f, "# Settings > Pop-up messages: 0 = hide all pop-up (toast) messages\n"
-               "popup_messages=%d\n", st.toasts);
+               "popup_messages=%d\n"
+               "# Settings > Volume overlay: 1 = volume pill at the bottom while adjusting / muted\n"
+               "volume_overlay=%d\n", st.toasts, st.vol_osd);
     fprintf(f, "# Favourites order (X on the Favourites page): 0 added, 1 name, 2 country, 3 distance, 4 type, 5 frequency\n"
                "fav_sort=%d\n", st.fav_sort);
     fprintf(f, "# main menu sections collapsed (1) or expanded (0)\nmenu_favourites_collapsed=%d\nmenu_local_collapsed=%d\nmenu_online_collapsed=%d\n",
@@ -804,10 +924,11 @@ static void save_settings(void)
             st.fav_stn_open, st.fav_rx_open);
     fprintf(f, "# local RTL-SDR: rtl_gain_tenths in tenths of dB (-2 = AUTO by band), rtl_samplerate 250000 1024000 1536000 1792000 1920000 2048000 2160000 2400000 (2560000 2880000 3200000 experimental), rtl_ppm correction\n"
                "rtl_gain_tenths=%d\nrtl_samplerate=%d\nrtl_ppm=%d\n", st.rtl_gain, st.rtl_rate, st.rtl_ppm);
-    fprintf(f, "# Settings > Remote access: ssh_server=1 runs an SSH server (port %d, keys in ssh/authorized_keys);\n"
+    fprintf(f, "# Settings > Debugging: ssh_server=1 runs an SSH server (port %d, or 2222 when the system holds it; keys in ssh/authorized_keys);\n"
                "# live_monitor=1 serves http://<device>:%d/?pin=<remote_pin> (live screen, buttons, log)\n"
-               "ssh_server=%d\nlive_monitor=%d\nremote_pin=%s\n",
-            REMOTE_SSH_PORT, REMOTE_WEB_PORT, st.ssh_on, st.web_on, st.remote_pin);
+               "# monitor_mutes_device=1: the device stays silent while the page plays the sound\n"
+               "ssh_server=%d\nlive_monitor=%d\nremote_pin=%s\nmonitor_mutes_device=%d\n",
+            REMOTE_SSH_PORT, REMOTE_WEB_PORT, st.ssh_on, st.web_on, st.remote_pin, st.web_mute);
     fprintf(f, "# your location, used to sort receivers by distance.\n"
                "# location_auto=1 looks it up from your internet address (ip-api.com) at start;\n"
                "# set location_auto=0 to keep my_lat/my_lon fixed.\n"
@@ -1165,6 +1286,14 @@ static void fill_out(int16_t *out, int n, int rate)
      * sends full level, so the headphones get the full sound quality and the
      * volume is the same whether set on the handheld or on the AirPods. */
     if (out_bt && !st.muted) gain = 1.0f;
+    /* live monitor sound: the page gets the sound at full level (it has its own volume and
+     * mute). The device's own mute (SELECT) and volume act on the device only - the stream
+     * keeps playing (user, 2026-12-22). Debugging > Live monitor > "Mute device while PC
+     * listens" silences the device while a page plays, without touching the SELECT mute. */
+    static int16_t web[4096 * 2];
+    int web_on = remote_audio_listeners() > 0 && n <= 4096;
+    const float wgain = 1.0f;
+    if (web_on && st.web_mute) gain = 0.0f;
 
     pthread_mutex_lock(&ab.m);
     if (ab.count > rate * 8 / 10) { /* too much latency: drop down to 0.3 s */
@@ -1175,25 +1304,33 @@ static void fill_out(int16_t *out, int n, int rate)
     if (ab.prebuf && ab.count < rate / 4) {
         memset(out, 0, sizeof *out * 2 * (size_t)n);
         pthread_mutex_unlock(&ab.m);
+        if (web_on) remote_audio_push(out, n, rate); /* (silence keeps the page's timing) */
         return;
     }
     ab.prebuf = 0;
     for (int i = 0; i < n; i++) {
         if (ab.count == 0) {
             out[2 * i] = out[2 * i + 1] = 0;
+            if (web_on) web[2 * i] = web[2 * i + 1] = 0;
             ab.prebuf = 1;
             continue;
         }
         for (int c = 0; c < 2; c++) {
-            float v = ab.buf[ab.r][c] * gain;
+            float s = ab.buf[ab.r][c];
+            float v = s * gain;
             if (v > 32767) v = 32767;
             if (v < -32768) v = -32768;
             out[2 * i + c] = (int16_t)v;
+            if (web_on) {
+                float u = s * wgain;
+                web[2 * i + c] = (int16_t)(u > 32767 ? 32767 : u < -32768 ? -32768 : u);
+            }
         }
         ab.r = (ab.r + 1) % cap;
         ab.count--;
     }
     pthread_mutex_unlock(&ab.m);
+    if (web_on) remote_audio_push(web, n, rate);
 }
 
 static void audio_cb(void *user, Uint8 *stream, int len)
@@ -1767,6 +1904,52 @@ static int mw_step_hz(void)
     else if (!isnan(st.my_lon)) lon = st.my_lon;
     return !isnan(lon) && lon < -30 && lon > -170 ? 10000 : 9000;
 }
+/* AMS by region: where the receiver is decides what a VHF/UHF frequency most likely carries.
+ *  - outside the Americas, 380-400 MHz is land mobile / public safety (NFM; Europe: TETRA),
+ *    not military aviation (e.g. a Japan SpyServer at 399.3 MHz is clear in NFM, not AM);
+ *  - Asia-Pacific: cheap VHF wireless (karaoke / videoke) mics sit at 170-270 MHz, FM
+ *    (e.g. 261.807 MHz is clear in NFM).
+ * A region band beats a WIDER named band (MIL AIR); narrower named bands (MIL GUARD 243) still win.
+ * Location unknown: only the AR_ALL lines (the ham sub-bands) apply. */
+/* Also ham sub-bands whose mode differs from the band's (IARU / ARRL band plans): the FM parts
+ * of 10 m and 6 m, the SSB parts at the bottom of 2 m / 70 cm / 23 cm. AMS only (not in L1/R1). */
+enum { AR_ALL, AR_NOT_AMERICAS, AR_APAC };
+static const struct { band_def b; int where; } ams_region[] = {
+    { { "10M FM",        29600000, M_NFM,   29520000,   29700000 }, AR_ALL },
+    { { "6M FM",         52525000, M_NFM,   51000000,   54000000 }, AR_ALL },
+    { { "2M SSB",       144300000, M_USB,  144000000,  144500000 }, AR_ALL },
+    { { "70CM SSB",     432200000, M_USB,  432000000,  432500000 }, AR_ALL },
+    { { "23CM SSB",    1296200000, M_USB, 1296000000, 1296800000 }, AR_ALL },
+    { { "UHF RADIO",    390000000, M_NFM,  380000000,  400000000 }, AR_NOT_AMERICAS },
+    { { "WIRELESS MICS", 230000000, M_NFM, 170000000,  270000000 }, AR_APAC },
+};
+static const band_def *ams_region_at(long long f)
+{
+    double lon = NAN;
+    if (!is_rtl() && st.server.has_pos) lon = st.server.lon;
+    else if (!isnan(st.my_lon)) lon = st.my_lon;
+    int known = !isnan(lon), americas = known && lon < -30 && lon > -170, apac = known && (lon >= 60 || lon <= -170);
+    const band_def *best = NULL;
+    for (size_t i = 0; i < sizeof ams_region / sizeof ams_region[0]; i++) {
+        const band_def *b = &ams_region[i].b;
+        int w = ams_region[i].where;
+        if (w == AR_NOT_AMERICAS && (!known || americas)) continue;
+        if (w == AR_APAC && !apac) continue;
+        if (f >= b->lo && f < b->hi && (!best || b->hi - b->lo < best->hi - best->lo)) best = b;
+    }
+    return best;
+}
+/* the named band found at f (or NULL) -> what AMS goes by: a regional band if it is narrower,
+ * else the named band, else the AMS-only fallback ranges (regional FM, NFM land mobile) */
+static const band_def *auto_band_at(long long f);
+static const band_def *ams_pick(const band_def *named, long long f)
+{
+    const band_def *r = ams_region_at(f), *h = band_holding(f);
+    /* a narrower named band inside (ISM 433 in the dongle's 70CM page, MIL GUARD 243.0 in the mic range) */
+    if (h && named && h->hi - h->lo < named->hi - named->lo) named = h;
+    if (r && (!named || r->hi - r->lo < named->hi - named->lo)) return r;
+    return named ? named : ams_extra_at(f);
+}
 static int band_step_hz(long long f, int mode)
 {
     const band_def *b = band_holding(f);
@@ -1786,6 +1969,7 @@ static int band_step_hz(long long f, int mode)
  * (only within 20% of a step: never jumps to another channel; SSB/CW are never moved) */
 static Uint32 ams_flash_t; /* when Auto last set mode / step: the AMS badge flashes */
 #define AMS_FLASH_MS 2000
+static int spy_shared(double *lo, double *hi);
 static void auto_step(void)
 {
     if (!st.automode) return;
@@ -1796,6 +1980,9 @@ static void auto_step(void)
     if (st.mode == M_USB || st.mode == M_LSB || st.mode == M_CW) return;
     long long grid = st.mode == M_WFM ? 50000 : hz; /* FM: 50 kHz grid (some countries use .x5 MHz) */
     long long near = (st.freq + grid / 2) / grid * grid;
+    double wlo, whi; /* shared SpyServer: never onto a channel outside the window (H log: the dial
+                      * at the 399.2775 edge was snapped to 399.275, clamped back, again each press) */
+    if (spy_shared(&wlo, &whi) && (near < (long long)wlo || near > (long long)whi)) return;
     if (llabs(near - st.freq) * 5 <= grid && near != st.freq) {
         fprintf(stderr, "[auto] %lld Hz snapped to the %lld Hz channel grid: %lld Hz\n", st.freq, grid, near);
         st.freq = near;
@@ -1913,6 +2100,32 @@ static float r_smeter(void)
     return is_owrx() ? owrx_smeter_db(O) : kiwi_smeter_dbm(K);
 }
 
+/* A SpyServer shared with another listener who controls its device: this client may tune only
+ * inside the window around where that listener has it (ClientSync CanControl = 0). H log
+ * 2026-12-22, Japan server: L1/R1 jumped to bands outside the window - the band's mode was set
+ * (USB, AM ...) but the frequency was pulled back into the FM window, so WFM was lost - and ATS
+ * found nothing more, all without a word. Now the app says so (spy_blocked: a panel when pop-ups
+ * are on; the bottom bar's listeners icon turns orange always) and never switches to a band it can't reach. */
+static Uint32 spy_block_t;
+static double spy_block_lo, spy_block_hi;
+static void show_prompt(const char *m);
+static int spy_shared(double *lo, double *hi)
+{
+    if (!is_spy() || rtl_spy_control(R, NULL) != 0) return 0;
+    return rtl_spy_range(R, lo, hi);
+}
+static void spy_blocked(void)
+{
+    double lo, hi;
+    if (!spy_shared(&lo, &hi)) return;
+    Uint32 now = SDL_GetTicks();
+    if (!spy_block_t || now - spy_block_t > 4000)
+        fprintf(stderr, "[spy] blocked: another listener controls this SpyServer, tuning only %.3f-%.3f MHz\n", lo / 1e6, hi / 1e6);
+    spy_block_t = now ? now : 1;
+    spy_block_lo = lo;
+    spy_block_hi = hi;
+}
+
 /* Tunable range in Hz: whole HF band on a KiwiSDR, the current band (profile) on OpenWebRX. */
 static void r_range(double *lo, double *hi)
 {
@@ -2016,8 +2229,12 @@ static void apply_tune(int force_wf)
     }
     double lo_hz, hi_hz;
     r_range(&lo_hz, &hi_hz);
-    if (st.freq < (long long)lo_hz) st.freq = (long long)ceil(lo_hz);
-    if (st.freq > (long long)hi_hz) st.freq = (long long)hi_hz;
+    {
+        long long want = st.freq;
+        if (st.freq < (long long)lo_hz) st.freq = (long long)ceil(lo_hz);
+        if (st.freq > (long long)hi_hz) st.freq = (long long)hi_hz;
+        if (st.freq != want && llabs(st.freq - want) > 1000) spy_blocked(); /* (a shared SpyServer: say why) */
+    }
     if (!mode_ok(st.mode)) { st.mode = M_AM; st.bwi = 0; }
     int lo, hi;
     passband(st.mode, st.bwi, &lo, &hi);
@@ -2313,6 +2530,16 @@ static Uint32 rc_due;     /* next retry time (0 = none waiting) */
 static int rc_gave_up;    /* all retries used: wait until the user connects again */
 static int rc_auto;       /* connect_server() call made by the auto reconnect itself */
 static Uint32 rc_ok_since;/* connected since (0 = not connected) */
+/* a receiver you picked that has not been reached once yet. H log 2026-12-22: SpyServers
+ * 106.72.217.66:5566, Sergio Corda 81.56.36.28:5555, Erba 37.247.48.92:62731 - "connect:
+ * Connection timed out", retried again and again. airspy.com listed them "online", seen seconds
+ * before, 0 users - but from the PC too nothing answered in 20 s: their owners' routers do not
+ * let visitors in. Retrying can't help, so: no auto retries, and the bar says so. */
+static int rc_never_up;
+static int rc_unreachable(const char *msg)
+{
+    return strstr(msg, "timed out") || strstr(msg, "refused");
+}
 
 /* Connects now, or after the anti-ban gap when reconnecting to the same OpenWebRX receiver. */
 static int radio_started; /* a receiver was chosen this session (nothing connects by itself at start) */
@@ -2321,7 +2548,7 @@ static void connect_server(void)
     if (!st.server.host[0]) return;
     radio_started = 1;
     remember_online(&st.server);
-    if (!rc_auto) { rc_attempts = 0; rc_gave_up = 0; } /* a connection you asked for: fresh retries */
+    if (!rc_auto) { rc_attempts = 0; rc_gave_up = 0; rc_never_up = 1; } /* a connection you asked for: fresh retries */
     rc_due = 0;
     stereo_reset = 1;
     Uint32 now = SDL_GetTicks();
@@ -2477,6 +2704,7 @@ static void auto_reconnect_poll(void)
     char msg[160];
     kiwi_state s = r_status(msg, sizeof msg);
     if (s == KIWI_CONNECTED) {
+        rc_never_up = 0;
         if (!rc_ok_since) rc_ok_since = now;
         if (now - rc_ok_since > 20000) rc_attempts = 0;
         rc_gave_up = 0;
@@ -2487,6 +2715,13 @@ static void auto_reconnect_poll(void)
     if (!st.autorc || !st.server.host[0] || conn_pending || bt_test_until) { rc_due = 0; return; }
     if (s != KIWI_ERROR) { if (s == KIWI_IDLE) rc_due = 0; return; }
     if (rc_gave_up || rc_hopeless(msg)) { rc_due = 0; return; }
+    if (rc_never_up && rc_unreachable(msg)) { /* never reached: retrying won't open their door */
+        if (!rc_gave_up) fprintf(stderr, "[reconnect] not retrying %s:%d - it has not answered once (%s)\n",
+                                 st.server.host, st.server.port, msg);
+        rc_gave_up = 1;
+        rc_due = 0;
+        return;
+    }
     if (!rc_due) {
         if (st.rc_tries != RC_ALWAYS && rc_attempts >= st.rc_tries) {
             rc_gave_up = 1;
@@ -2638,6 +2873,21 @@ static void rtl_poll(void)
     /* STR on the dongle: its own stereo decoder has locked to the station's 19 kHz pilot */
     stereo_seen = st.mode == M_WFM && rtl_stereo_pilot(R);
     rtl_set_stereo(R, st.stereo);
+    if (is_spy()) { /* a shared SpyServer: say so when connecting, and when control comes or goes */
+        static int seen_ctl = -1, seen_chg = -1;
+        int chg, ctl = rtl_spy_control(R, &chg);
+        if (ctl < 0) seen_ctl = seen_chg = -1; /* (connecting) */
+        else if (seen_ctl < 0 || chg != seen_chg) {
+            int first_sync = seen_ctl < 0;
+            seen_ctl = ctl;
+            seen_chg = chg;
+            if (!ctl) spy_blocked();
+            else if (!first_sync) {
+                spy_block_t = 0;
+                show_toast("SpyServer: the other listener left - you can tune all bands now"); /* (pop-up setting decides) */
+            }
+        }
+    }
     owrx_info in;
     rtl_get_info(R, &in);
     if (in.samp_rate <= 0 || in.gen == rtl_gen_seen) return;
@@ -2650,13 +2900,8 @@ static void rtl_poll(void)
             freq_wait = 0;
             st.freq = (long long)in.start_hz;
             if (is_spy()) { /* a SpyServer's own frequency: the mode of the band it is in (FM broadcast: WFM) */
-                int best = -1;
-                for (int i = 0; i < band_count(); i++) {
-                    const band_def *b = band_at(i);
-                    if (st.freq >= b->lo && st.freq <= b->hi &&
-                        (best < 0 || b->hi - b->lo < band_at(best)->hi - band_at(best)->lo)) best = i;
-                }
-                if (best >= 0) { st.mode = band_at(best)->mode; st.bwi = 0; }
+                const band_def *b = auto_band_at(st.freq); /* (same choice as AMS: region, Japan FM ...) */
+                if (b) { st.mode = b->mode; st.bwi = 0; }
             }
         }
         mem_live = 1;
@@ -2744,10 +2989,17 @@ static void owrx_band_pending(void)
 static void kiwi_band_go(int nb, int mode_always)
 {
     if (nb < 0 || nb >= band_count()) return;
-    st.band = nb;
     const band_def *bd = band_at(nb);
+    double wl, wh;
+    long long fgo = bd->hz;
+    if (spy_shared(&wl, &wh)) { /* shared SpyServer: a band outside its window can't be reached */
+        if (bd->hi < wl || bd->lo > wh) { spy_blocked(); return; } /* (mode and dial stay as they are) */
+        if (fgo < (long long)ceil(wl)) fgo = (long long)ceil(wl); /* the part of the band inside the window */
+        if (fgo > (long long)wh) fgo = (long long)wh;
+    }
+    st.band = nb;
     snprintf(band_label, sizeof band_label, "%s", bd->name);
-    st.freq = bd->hz;
+    st.freq = fgo;
     /* the dongle's bands need very different modes (WFM / AM / NFM): always set it there */
     if (st.automode || is_iq() || mode_always) {
         st.mode = bd->mode;
@@ -3011,17 +3263,10 @@ static void auto_apply(int tune, char *t, size_t tn)
             int c = owrx_profile_current(O);
             if (c >= 0) owrx_profile_name(O, c, band, sizeof band);
         }
-    } else if (is_rtl()) {
-        int pg = rtl_page_of(st.freq);
-        if (pg >= 0) { m = rpages[pg].b->mode; snprintf(band, sizeof band, "%s", rpages[pg].b->name); }
-    } else { /* KiwiSDR (HF list) / SpyServer (HF + VHF list): the narrowest band holding the dial */
-        int best = -1;
-        for (int i = 0; i < band_count(); i++) {
-            const band_def *b = band_at(i);
-            if (st.freq >= b->lo && st.freq <= b->hi && (best < 0 || b->hi - b->lo < band_at(best)->hi - band_at(best)->lo))
-                best = i;
-        }
-        if (best >= 0) { m = band_at(best)->mode; snprintf(band, sizeof band, "%s", band_at(best)->name); }
+    } else { /* dongle: its page band; KiwiSDR / SpyServer: the narrowest band holding the dial;
+              * then by region and the AMS-only ranges (auto_band_at) */
+        const band_def *b = auto_band_at(st.freq);
+        if (b) { m = b->mode; snprintf(band, sizeof band, "%s", b->name); }
     }
     if (st.cwdec || st.sstv)
         snprintf(t, tn, "Auto mode ON - mode kept while the %s decoder is on", st.cwdec ? "Morse" : "SSTV");
@@ -3047,14 +3292,14 @@ static const band_def *auto_band_at(long long f)
     if (is_owrx()) return NULL;
     if (is_rtl()) {
         int pg = rtl_page_of(f);
-        return pg >= 0 ? rpages[pg].b : NULL;
+        return ams_pick(pg >= 0 ? rpages[pg].b : NULL, f);
     }
     const band_def *best = NULL;
     for (int i = 0; i < band_count(); i++) {
         const band_def *b = band_at(i);
         if (f >= b->lo && f <= b->hi && (!best || b->hi - b->lo < best->hi - best->lo)) best = b;
     }
-    return best;
+    return ams_pick(best, f);
 }
 
 /* Left / Right tuning (AMS must also switch when tuning by hand from AIRBAND into FM
@@ -3063,8 +3308,9 @@ static const band_def *auto_band_at(long long f)
 static void auto_on_tune(long long from)
 {
     if (!st.automode || st.cwdec || st.sstv) return;
-    const band_def *nb = auto_band_at(st.freq);
-    if (!nb || nb == auto_band_at(from) || !mode_ok(nb->mode)) return;
+    const band_def *nb = auto_band_at(st.freq), *ob = auto_band_at(from);
+    /* (same name = the same band: Japan FM 76-87.5 runs on into FM RADIO 87.5-108) */
+    if (!nb || nb == ob || (ob && !strcmp(nb->name, ob->name)) || !mode_ok(nb->mode)) return;
     int changed = nb->mode != st.mode;
     if (changed) { st.mode = nb->mode; st.bwi = 0; }
     auto_step();
@@ -3377,7 +3623,10 @@ enum {
     MI_HDR_STN, MI_HDR_RX, MI_STN, MI_NOSTN, /* Favourites: STATIONS / RECEIVERS sections */
     MI_HDR_FAV, /* main menu category FAVOURITES (above LOCAL / ONLINE) */
     /* (menu / settings items stay before MI_CW_DEC: the ranges below are checked with >=) */
-    MI_SETTINGS, MI_CLOCK, MI_TIMESYNC, MI_TOASTS, MI_AUTORC, MI_RC_TRIES, MI_SSH, MI_MONITOR, MI_REMOTE_INFO,
+    MI_SETTINGS, MI_CLOCK, MI_TIMESYNC, MI_TOASTS, MI_VOLOSD, MI_SCRTIMER, MI_AUTORC, MI_RC_TRIES, MI_SSH, MI_MONITOR, MI_REMOTE_INFO,
+    MI_DEBUG, /* Settings > Debugging page (SSH server, live monitor) */
+    MI_SSH_HOWTO, /* Debugging: "How to connect from a PC" (opens the how-to panel) */
+    MI_MON_MUTE,  /* Debugging: mute the device while the live monitor page plays the sound */
     MI_BUTTONS, MI_BTN_SETUP,
     MI_WIFI, MI_BT,
     MI_WIFI_POWER, MI_WIFI_SCAN, MI_WIFI_NET, MI_WIFI_NONE,
@@ -3394,8 +3643,11 @@ typedef struct { int kind, arg; } menu_item;
 
 /* PG_CW and PG_SSTV are the decoders' own settings pages (Start on the decoder
  * screen); they are not part of the menu and never reopened by Menu. */
-enum { PG_MAIN, PG_FAVS, PG_CW, PG_SSTV, PG_BROWSE, PG_HELP, PG_SETTINGS, PG_WIFI, PG_BT, PG_AIRPODS, PG_STT, PG_SQL, PG_STT_LANG, PG_COUNT };
+enum { PG_MAIN, PG_FAVS, PG_CW, PG_SSTV, PG_BROWSE, PG_HELP, PG_SETTINGS, PG_WIFI, PG_BT, PG_AIRPODS, PG_STT, PG_SQL, PG_STT_LANG,
+       PG_DEBUG, PG_COUNT };
 static char ap_page_mac[18]; /* the AirPods the AirPods page is about */
+static int howto_open;         /* Debugging > How to connect from a PC: the steps panel (draw_howto) */
+static int howto_port, howto_keys;
 static int menu_page;          /* the menu page showing while the menu is open (not BROWSE / HELP) */
 static int last_page = PG_MAIN; /* page to reopen */
 static int page_sel[PG_COUNT]; /* highlighted line per menu page */
@@ -3508,12 +3760,19 @@ static int build_menu(menu_item *it)
         return n;
     }
     if (menu_page == PG_SETTINGS) {
-        static const int k[] = { MI_CLOCK, MI_TIMESYNC, MI_TOASTS, MI_AUTORC, MI_RC_TRIES, MI_SQL, MI_WIFI, MI_BT, MI_STT,
-                                 MI_BUTTONS, MI_BTN_SETUP, MI_SSH, MI_MONITOR, MI_REMOTE_INFO };
+        static const int k[] = { MI_CLOCK, MI_TIMESYNC, MI_TOASTS, MI_VOLOSD, MI_SCRTIMER, MI_AUTORC, MI_RC_TRIES, MI_SQL, MI_WIFI, MI_BT, MI_STT,
+                                 MI_BUTTONS, MI_BTN_SETUP, MI_DEBUG };
         for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++)
-            if ((k[i] != MI_BT || BT_ENABLED) && (k[i] != MI_RC_TRIES || st.autorc) &&
-                (k[i] != MI_REMOTE_INFO || st.ssh_on || st.web_on))
+            if ((k[i] != MI_BT || BT_ENABLED) && (k[i] != MI_RC_TRIES || st.autorc))
                 it[n++] = (menu_item){ k[i], 0 };
+        return n;
+    }
+    if (menu_page == PG_DEBUG) { /* SSH server + live monitor (moved here from Settings, 2026-12-22) */
+        it[n++] = (menu_item){ MI_SSH, 0 };
+        it[n++] = (menu_item){ MI_MONITOR, 0 };
+        if (st.web_on) it[n++] = (menu_item){ MI_MON_MUTE, 0 };
+        if (st.ssh_on || st.web_on) it[n++] = (menu_item){ MI_REMOTE_INFO, 0 };
+        it[n++] = (menu_item){ MI_SSH_HOWTO, 0 };
         return n;
     }
     if (menu_page == PG_SQL) {
@@ -3672,11 +3931,9 @@ static void menu_label(const menu_item *m, char *out, size_t n)
         stn_freq_str(s->freq, fq, sizeof fq);
         snprintf(cn, sizeof cn, "%s", s->rx.country);
         cn[12] = 0;
-        char left[120];
-        int l = snprintf(left, sizeof left, "%s %s %s  ", net_tag(s->rx.net), fq, modes[s->mode].name);
-        int room = (menu_page == PG_MAIN ? 37 : 39) - l - (cn[0] ? (int)strlen(cn) + 2 : 0); /* (deeper in the main menu) */
-        if (room < 0) room = 0;
-        snprintf(out, n, "%s%.*s%s%s", left, room, s->rx.net == NET_RTL ? "this device" : s->rx.name, cn[0] ? "\t" : "", cn);
+        /* (the whole name: the menu cuts it at the edge and scrolls it on the highlighted row) */
+        snprintf(out, n, "%s %s %s  %s%s%s", net_tag(s->rx.net), fq, modes[s->mode].name,
+                 s->rx.net == NET_RTL ? "this device" : s->rx.name, cn[0] ? "\t" : "", cn);
         break;
     }
     case MI_CW: snprintf(out, n, "Morse decoder  >\t%s", st.cwdec ? "ON" : "OFF"); break;
@@ -3713,10 +3970,8 @@ static void menu_label(const menu_item *m, char *out, size_t n)
         const server_def *s = &st.list[m->arg];
         char cn[25];
         snprintf(cn, sizeof cn, "%s", s->country);
-        cn[16] = 0; /* very long country names are cut, so the name keeps >= 16 letters */
-        int room = (menu_page == PG_MAIN ? 37 : 39) - 7 - (cn[0] ? (int)strlen(cn) + 2 : 0); /* 7 = "[KIWI] "; indented under RECEIVERS */
-        snprintf(out, n, "%s %.*s%s%s", net_tag(s->net), room, s->name,
-                 cn[0] ? "\t" : "", cn);
+        cn[16] = 0; /* very long country names are cut, so the name keeps room */
+        snprintf(out, n, "%s %s%s%s", net_tag(s->net), s->name, cn[0] ? "\t" : "", cn); /* (name scrolls when highlighted) */
         break;
     }
     case MI_NOFAV: snprintf(out, n, "No favourites yet"); break;
@@ -3725,6 +3980,12 @@ static void menu_label(const menu_item *m, char *out, size_t n)
     case MI_CLOCK: snprintf(out, n, "Clock format\t< %s >", st.clock24 ? "24-HOUR" : "12-HOUR"); break;
     case MI_TIMESYNC: snprintf(out, n, "Set device clock from internet\t< %s >", st.timesync ? "ON" : "OFF"); break;
     case MI_TOASTS: snprintf(out, n, "Pop-up messages\t< %s >", st.toasts ? "ON" : "OFF"); break;
+    case MI_VOLOSD: snprintf(out, n, "Volume overlay\t< %s >", st.vol_osd ? "ON" : "OFF"); break;
+    case MI_SCRTIMER: {
+        static const char *const nm[] = { "NEVER", "15 S", "30 S", "1 MIN", "3 MIN", "5 MIN" };
+        snprintf(out, n, "Screen off timer\t< %s >", nm[st.scr_timer]);
+        break;
+    }
     case MI_AUTORC: snprintf(out, n, "Auto reconnect\t< %s >", st.autorc ? "ON" : "OFF"); break;
     case MI_BUTTONS: snprintf(out, n, "Buttons (all apps)\t< %s >", bm_layout_label()); break;
     case MI_BTN_SETUP: snprintf(out, n, "Controls (change buttons and combos)"); break;
@@ -3746,7 +4007,17 @@ static void menu_label(const menu_item *m, char *out, size_t n)
         remote_ip(ip, sizeof ip);
         if (!ip[0]) snprintf(out, n, "    No Wi-Fi address");
         else if (st.web_on) snprintf(out, n, "    %s:%d\tPIN %s", ip, REMOTE_WEB_PORT, st.remote_pin);
+        else if (remote_ssh_port() != 22) snprintf(out, n, "    ssh -p %d root@%s", remote_ssh_port(), ip);
         else snprintf(out, n, "    ssh root@%s", ip);
+        break;
+    }
+    case MI_SSH_HOWTO: snprintf(out, n, "How to connect from a PC  >"); break;
+    case MI_MON_MUTE:
+        snprintf(out, n, "    Mute device while PC listens\t< %s >", st.web_mute ? "ON" : "OFF");
+        break;
+    case MI_DEBUG: {
+        int s = st.ssh_on, w = st.web_on;
+        snprintf(out, n, "Debugging  >\t%s", s && w ? "SSH + MONITOR" : s ? "SSH ON" : w ? "MONITOR ON" : "OFF");
         break;
     }
     case MI_WIFI:
@@ -3770,7 +4041,7 @@ static void menu_label(const menu_item *m, char *out, size_t n)
         if (w->active) snprintf(v, sizeof v, "CONNECTED %d%%", w->signal < 0 ? 0 : w->signal);
         else if (w->signal >= 0) snprintf(v, sizeof v, "%d%%", w->signal);
         else snprintf(v, sizeof v, "OUT OF RANGE");
-        snprintf(out, n, "%.*s\t%s", 39 - (int)strlen(v), w->name, v);
+        snprintf(out, n, "%s\t%s", w->name, v);
         break;
     }
     case MI_WIFI_NONE: snprintf(out, n, "No saved networks"); break;
@@ -3785,7 +4056,7 @@ static void menu_label(const menu_item *m, char *out, size_t n)
         const char *v = d->connected ? (!strcasecmp(d->mac, audio_route) ? (d->airpods ? "SOUND HERE  >" : "SOUND HERE")
                                                                           : (d->airpods ? "CONNECTED  >" : "CONNECTED"))
                         : d->paired ? "PAIRED" : "NEW - A PAIRS";
-        snprintf(out, n, "%.*s\t%s", 39 - (int)strlen(v), d->name, v);
+        snprintf(out, n, "%s\t%s", d->name, v);
         break;
     }
     case MI_BT_NONE: snprintf(out, n, "No devices - scan to find one"); break;
@@ -4047,6 +4318,17 @@ static void settings_item(int kind, int arg, int dir)
         if (!st.toasts) toast_time = 0; /* hide one that is up now */
         save_settings();
         break;
+    case MI_VOLOSD:
+        st.vol_osd = dir == 0 ? !st.vol_osd : dir > 0;
+        save_settings();
+        break;
+    case MI_SCRTIMER: /* Never -> 15 s -> ... -> 5 min (A goes round, Left/Right stop at the ends) */
+        if (dir == 0) st.scr_timer = (st.scr_timer + 1) % SCR_TIMER_N;
+        else if (dir > 0 && st.scr_timer < SCR_TIMER_N - 1) st.scr_timer++;
+        else if (dir < 0 && st.scr_timer > 0) st.scr_timer--;
+        last_input = SDL_GetTicks(); /* the count starts now */
+        save_settings();
+        break;
     case MI_AUTORC:
         st.autorc = dir == 0 ? !st.autorc : dir > 0;
         if (!st.autorc) rc_due = 0;
@@ -4067,9 +4349,24 @@ static void settings_item(int kind, int arg, int dir)
         save_settings();
         if (remote_ssh_set(on) != 0) show_toast(remote_ssh_msg());
         else if (on && !remote_ssh_keys()) show_toast("SSH on - add a PC key to RG35xxSDR/ssh/authorized_keys");
-        else if (on) show_toast("SSH server on (port 22)");
+        else if (on) {
+            char m[64];
+            snprintf(m, sizeof m, "SSH server on (port %d)", remote_ssh_port());
+            show_toast(m);
+        }
         break;
     }
+    case MI_DEBUG: if (dir == 0) menu_open_page(PG_DEBUG); break;
+    case MI_MON_MUTE:
+        st.web_mute = dir == 0 ? !st.web_mute : dir > 0;
+        save_settings();
+        break;
+    case MI_SSH_HOWTO:
+        if (dir) break;
+        howto_open = 1;
+        howto_port = remote_ssh_port_guess(); /* (2222 on the H: its own OpenSSH holds 22) */
+        howto_keys = remote_ssh_keys();
+        break;
     case MI_MONITOR: {
         int on = dir == 0 ? !st.web_on : dir > 0;
         if (on == st.web_on && (!on || remote_web_running())) break;
@@ -4461,8 +4758,10 @@ static void menu_back(void)
         menu_sel = menu_pos_on(menu_page, MI_STT_MAIN);
         return;
     }
-    if (menu_open && (menu_page == PG_WIFI || menu_page == PG_BT || menu_page == PG_STT || menu_page == PG_SQL)) { /* back to Settings, on that line */
-        int k = menu_page == PG_WIFI ? MI_WIFI : menu_page == PG_BT ? MI_BT : menu_page == PG_SQL ? MI_SQL : MI_STT;
+    if (menu_open && (menu_page == PG_WIFI || menu_page == PG_BT || menu_page == PG_STT || menu_page == PG_SQL ||
+                      menu_page == PG_DEBUG)) { /* back to Settings, on that line */
+        int k = menu_page == PG_WIFI ? MI_WIFI : menu_page == PG_BT ? MI_BT : menu_page == PG_SQL ? MI_SQL
+              : menu_page == PG_DEBUG ? MI_DEBUG : MI_STT;
         page_sel[menu_page] = menu_sel;
         menu_page = PG_SETTINGS;
         menu_sel = menu_pos_on(PG_SETTINGS, k);
@@ -5031,14 +5330,16 @@ enum {
     FN_LOCK, FN_SCREEN, FN_EXIT,
     FN_TUNE_DN, FN_TUNE_UP, FN_STEP_UP, FN_STEP_DN, FN_BAND_DN, FN_BAND_UP, FN_BANDLIST, FN_ZOOM_OUT, FN_ZOOM_IN, FN_ATS,
     FN_MODE, FN_FILTER, FN_AUTO, FN_SQL_DN, FN_SQL_UP, FN_NR_UP, FN_NR_DN, FN_STEREO, FN_MUTE,
+    FN_LS_TUNE_DN, FN_LS_TUNE_UP, FN_LS_STEP_UP, FN_LS_STEP_DN, FN_LS_WCLOCK,
+    FN_RS_SQL_DN, FN_RS_SQL_UP, FN_RS_NR_UP, FN_RS_NR_DN, FN_RS_SONG,
     FN_FAV, FN_FAV_STN,
     FN_CAPTIONS, FN_CAPSIZE, FN_CW, FN_SSTV, FN_SONG,
     FN_WCLOCK, FN_SLEEP, FN_MENU, FN_START,
     FN_GAIN_UP, FN_GAIN_DN, FN_RATE_DN, FN_RATE_UP, FN_PPM_DN, FN_PPM_UP, FN_BIAS, FN_COUNT
 };
-/* sections: 0 everywhere; 1..5 the radio screen; 6 the radio screen with the local dongle.
- * CTL_SUBGROUP_FROM 2: sections 2.. clash-check against section 1 (all one screen). */
-enum { G_ALL, G_TUNE, G_MODE, G_FAV, G_DECODE, G_TOOLS, G_RTL, G_COUNT };
+/* sections: 0 everywhere; 1..6 the radio screen (G_STICKS: RG35XX H only); 7 the radio screen with
+ * the local dongle. CTL_SUBGROUP_FROM 2: sections 2.. clash-check against section 1 (all one screen). */
+enum { G_ALL, G_TUNE, G_MODE, G_STICKS, G_FAV, G_DECODE, G_TOOLS, G_RTL, G_COUNT };
 #define B1(x) CTL_BIT(BM_##x)
 #define B2(x, y) (CTL_BIT(BM_##x) | CTL_BIT(BM_##y))
 #define B3(x, y, z) (CTL_BIT(BM_##x) | CTL_BIT(BM_##y) | CTL_BIT(BM_##z))
@@ -5068,6 +5369,20 @@ static const ctl_fn ctl_fns[FN_COUNT] = {
     { "stereo", "FM stereo / mono", B2(START, X), G_MODE, 0 },
     { "mute", "Mute / unmute", B1(SELECT), G_MODE, 0 },
 
+    /* JOYSTICKS (RG35XX H; the whole section is hidden on the Plus, which has no sticks). On the
+     * page each stick's on/off row comes first, then its rows (controls.h ctl_build_rows). */
+    { "tune_down_stick", "Tune down (left stick)", CTL_BIT(CTL_LS_LEFT), G_STICKS, CTL_REPEAT },
+    { "tune_up_stick", "Tune up (left stick)", CTL_BIT(CTL_LS_RIGHT), G_STICKS, CTL_REPEAT },
+    { "step_up_stick", "Bigger tuning step (left stick)", CTL_BIT(CTL_LS_UP), G_STICKS, CTL_REPEAT },
+    { "step_down_stick", "Smaller tuning step (left stick)", CTL_BIT(CTL_LS_DOWN), G_STICKS, CTL_REPEAT },
+    /* pressing a stick (L3 / R3): open / close the world clock and the song page (user, 2026-12-22) */
+    { "world_clock_stick", "World clock (press the left stick)", CTL_BIT(BM_L3), G_STICKS, 0 },
+    { "squelch_down_stick", "Squelch down (right stick)", CTL_BIT(CTL_RS_LEFT), G_STICKS, CTL_REPEAT },
+    { "squelch_up_stick", "Squelch up (right stick)", CTL_BIT(CTL_RS_RIGHT), G_STICKS, CTL_REPEAT },
+    { "noise_up_stick", "Noise filter up (right stick)", CTL_BIT(CTL_RS_UP), G_STICKS, CTL_REPEAT },
+    { "noise_down_stick", "Noise filter down (right stick)", CTL_BIT(CTL_RS_DOWN), G_STICKS, CTL_REPEAT },
+    { "songs_stick", "Song recognition (press the right stick)", CTL_BIT(BM_R3), G_STICKS, 0 },
+
     { "favourite", "Save receiver as favourite", B2(X, Y), G_FAV, 0 },
     /* Up and X + Y in any order (a step change Up makes on the way is undone; X + Up,
      * Bias-T on the dongle, waits until it is let go and is dropped if Y joins) */
@@ -5094,7 +5409,7 @@ static const ctl_fn ctl_fns[FN_COUNT] = {
     { "rtl_bias_tee", "Bias-T on / off (asks before ON)", B2(X, UP), G_RTL, 0 },
 };
 static void fav_stn_keys(char *out, size_t n) { snprintf(out, n, "%s", ctl_str(FN_FAV_STN)); }
-static const char *const ctl_groups[G_COUNT] = { "EVERYWHERE", "RADIO: TUNING", "RADIO: MODE AND SOUND", "RADIO: FAVOURITES",
+static const char *const ctl_groups[G_COUNT] = { "EVERYWHERE", "RADIO: TUNING", "RADIO: MODE AND SOUND", "JOYSTICKS", "RADIO: FAVOURITES",
                                                  "RADIO: CAPTIONS AND DECODERS", "RADIO: CLOCK, TIMER AND MENUS",
                                                  "LOCAL DONGLE (RTL-SDR)" };
 
@@ -5224,6 +5539,13 @@ static void run_fn(int f, int repeat)
         if (!repeat) locked_toast();
         return;
     }
+    /* left-stick rows do the same as their D-pad originals */
+    if (f == FN_LS_TUNE_DN) f = FN_TUNE_DN;
+    else if (f == FN_LS_TUNE_UP) f = FN_TUNE_UP;
+    else if (f == FN_LS_STEP_UP) f = FN_STEP_UP;
+    else if (f == FN_LS_STEP_DN) f = FN_STEP_DN;
+    else if (f == FN_LS_WCLOCK) f = FN_WCLOCK; /* stick presses (L3 / R3) */
+    else if (f == FN_RS_SONG) f = FN_SONG;
     switch (f) {
     case FN_LOCK:
         st.locked = !st.locked;
@@ -5235,7 +5557,10 @@ static void run_fn(int f, int repeat)
         fprintf(stderr, "[quit] %s\n", ctl_str(FN_EXIT));
         quit = 1;
         break;
-    case FN_MUTE: st.muted = !st.muted; break;
+    case FN_MUTE:
+        st.muted = !st.muted;
+        vol_time = SDL_GetTicks(); /* unmuting: the overlay stays 1.5 s more with the speaker back */
+        break;
     case FN_TUNE_DN:
     case FN_TUNE_UP: {
         int up = f == FN_TUNE_UP;
@@ -5285,13 +5610,16 @@ static void run_fn(int f, int repeat)
          * no wrap-around from LW to 10 m or back: that was a jump across 28 MHz */
         int nb = -1;
         int nbn = band_count();
+        double wl = 0, wh = 0;
+        int shared = spy_shared(&wl, &wh); /* shared SpyServer: only bands inside its window */
         if (up) {
             for (int i = 0; i < nbn; i++)
-                if (band_at(i)->hz > st.freq + 500) { nb = i; break; }
+                if (band_at(i)->hz > st.freq + 500 && (!shared || (band_at(i)->hi >= wl && band_at(i)->lo <= wh))) { nb = i; break; }
         } else {
             for (int i = nbn - 1; i >= 0; i--)
-                if (band_at(i)->hz < st.freq - 500) { nb = i; break; }
+                if (band_at(i)->hz < st.freq - 500 && (!shared || (band_at(i)->hi >= wl && band_at(i)->lo <= wh))) { nb = i; break; }
         }
+        if (nb < 0 && shared) { spy_blocked(); break; }
         if (nb < 0) { show_toast(up ? "Highest band" : "Lowest band"); break; }
         kiwi_band_go(nb, 0);
         break;
@@ -5333,6 +5661,7 @@ static void run_fn(int f, int repeat)
     case FN_CAPSIZE: stt_size_toggle(); break;
     case FN_ATS: ats_toggle(); break;
     case FN_STEREO: stereo_toggle(); break;
+    case FN_RS_SQL_DN: case FN_RS_SQL_UP: case FN_RS_NR_UP: case FN_RS_NR_DN: /* right stick = same */
     case FN_SQL_DN:
     case FN_SQL_UP:
     case FN_NR_UP:
@@ -5341,6 +5670,10 @@ static void run_fn(int f, int repeat)
         Uint32 now = SDL_GetTicks();
         if (repeat && now - last_lvl < 300) break;
         last_lvl = now;
+        if (f == FN_RS_SQL_DN) f = FN_SQL_DN;
+        else if (f == FN_RS_SQL_UP) f = FN_SQL_UP;
+        else if (f == FN_RS_NR_UP) f = FN_NR_UP;
+        else if (f == FN_RS_NR_DN) f = FN_NR_DN;
         if (f == FN_SQL_DN || f == FN_SQL_UP) squelch_set(st.sql + (f == FN_SQL_UP ? 1 : -1));
         else noise_filter_set(st.nr + (f == FN_NR_UP ? 1 : -1));
         break;
@@ -5395,22 +5728,79 @@ static void run_fn(int f, int repeat)
  * closes the page) still work. */
 static int song_combo(void)
 {
-    if (!song_open || ctl_popcnt(ctl.held) < 2) return -1;
+    /* (also a stick press alone: R3 closes the page it opened, L3 swaps to the world clock) */
+    if (!song_open || (ctl_popcnt(ctl.held) < 2 && !(ctl.held & (CTL_BIT(BM_L3) | CTL_BIT(BM_R3))))) return -1;
     for (int f = 0; f < FN_COUNT; f++)
         if (ctl_fns[f].group >= G_TUNE && ctl_fns[f].group < G_RTL && ctl.bind[f] == ctl.held) return f;
     return -1;
 }
 
+/* Favourites in the menu (long lists): Left = collapse the STATIONS / RECEIVERS section the cursor
+ * is in (from any of its rows; the cursor jumps to its heading), Right = expand it (on the heading).
+ * The FAVOURITES heading itself works the same. Returns 1 if the press was used. */
+static int fav_fold(int expand)
+{
+    menu_item it[MENU_MAX];
+    int n = build_menu(it);
+    if (menu_sel < 0 || menu_sel >= n) return 0;
+    int sec = fav_section(it, menu_sel), k = it[menu_sel].kind;
+    if (k == MI_HDR_FAV) {
+        if (st.menu_fav_shut == !expand) return 1; /* already so */
+        st.menu_fav_shut = !expand;
+    } else if (sec) {
+        int h = menu_sel; /* the section's heading */
+        while (h > 0 && it[h].kind != (sec == 1 ? MI_HDR_STN : MI_HDR_RX)) h--;
+        int *open = sec == 1 ? &st.fav_stn_open : &st.fav_rx_open;
+        if (expand && menu_sel != h) return 1; /* Right inside an open section: nothing */
+        if (*open == expand) { menu_sel = h; return 1; }
+        *open = expand;
+        menu_sel = h;
+    } else return 0;
+    save_settings();
+    return 1;
+}
+
+/* LOCAL / ONLINE in the main menu: Left / Right on the heading = collapse / expand; Left on a
+ * receiver row that is already OFF collapses its section (cursor to the heading). A receiver
+ * that is ON is first switched OFF by Left as before (power_set). Returns 1 if the press was used. */
+static int main_fold(int expand)
+{
+    menu_item it[MENU_MAX];
+    int n = build_menu(it);
+    if (menu_sel < 0 || menu_sel >= n) return 0;
+    int k = it[menu_sel].kind;
+    if (k == MI_HDR_LOCAL || k == MI_HDR_ONLINE) {
+        int *shut = k == MI_HDR_LOCAL ? &st.menu_local_shut : &st.menu_online_shut;
+        if (*shut == !expand) return 1;
+        *shut = !expand;
+        save_settings();
+        return 1;
+    }
+    int w = k == MI_LOCAL_RTL ? PW_RTL : k == MI_BROWSE_KIWI ? PW_KIWI : k == MI_BROWSE_OWRX ? PW_OWRX :
+            k == MI_BROWSE_SPY ? PW_SPY : -1;
+    if (w < 0 || expand || power_on(w)) return 0;
+    int h = menu_sel;
+    while (h > 0 && it[h].kind != MI_HDR_LOCAL && it[h].kind != MI_HDR_ONLINE) h--;
+    if (it[h].kind == MI_HDR_LOCAL) st.menu_local_shut = 1;
+    else if (it[h].kind == MI_HDR_ONLINE) st.menu_online_shut = 1;
+    else return 0;
+    menu_sel = h;
+    save_settings();
+    return 1;
+}
+
 static void do_action(int a, int repeat)
 {
     int vol = a == A_VOLUP || a == A_VOLDN;
+    /* a stick press with that stick OFF (Settings > Controls) or no sticks at all: nothing */
+    if ((a == BM_L3 && (ctl.ls_off || ctl.no_sticks)) || (a == BM_R3 && (ctl.rs_off || ctl.no_sticks))) return;
     /* Screen off: any button turns it back on. That press does nothing else, and
      * neither does any other button until all are released - so the screen-off combo
      * pressed to wake the screen doesn't switch it straight off again. Locking is not
      * changed. Volume keys change the volume but leave the screen dark, locked or not.
      * L1 / R1 / L2 / R2 are ignored while it is off: no wake, no action (easy to
      * press by accident, e.g. in a pocket). */
-    if (screen_off && (a == A_L1 || a == A_R1 || a == A_L2 || a == A_R2)) {
+    if (screen_off && (a == A_L1 || a == A_R1 || a == A_L2 || a == A_R2 || a >= A_RS_UP)) { /* + right stick */
         if (!repeat) { swallow(a); swallowed |= 1u << a; }
         return;
     }
@@ -5423,8 +5813,10 @@ static void do_action(int a, int repeat)
         return;
     }
     if (vol) { /* works on every screen, also while locked */
+        int was = st.vol;
         st.vol = a == A_VOLUP ? (st.vol <= 95 ? st.vol + 5 : 100) : (st.vol >= 5 ? st.vol - 5 : 0);
         vol_time = SDL_GetTicks();
+        if (st.vol == was) vol_limit_time = vol_time; /* already at 0 / 100: the end block flashes */
         nc_hp_volume_set(st.vol); /* one volume: Bluetooth headphones follow */
         return;
     }
@@ -5432,12 +5824,20 @@ static void do_action(int a, int repeat)
     if (f == CTL_EAT) return;
     if (f >= 0) { run_fn(f, repeat); return; }
     if (!repeat && (f = song_combo()) >= 0) { ctl.used |= ctl.held; run_fn(f, 0); return; }
+    if (a >= A_COUNT) { /* sticks (directions, L3 / R3): only what Settings > Controls binds them to */
+        if (!repeat && st.locked) locked_toast();
+        return;
+    }
     if (st.locked) {
         if (!repeat) locked_toast();
         return;
     }
     if (gallery_open) {
         gallery_action(a, repeat);
+        return;
+    }
+    if (howto_open) { /* the SSH how-to panel: A, B, Start or Menu closes it (back to Debugging) */
+        if (!repeat && (a == A_A || a == A_B || a == A_START || a == A_MENU)) howto_open = 0;
         return;
     }
     if (bl_open) {
@@ -5487,7 +5887,11 @@ static void do_action(int a, int repeat)
             break;
         case A_LEFT: /* Morse page: change the highlighted setting (hold repeats) */
         case A_RIGHT:
-            if (menu_page == PG_MAIN) { /* LOCAL / ONLINE master power: Left OFF, Right ON */
+            if ((menu_page == PG_MAIN || menu_page == PG_FAVS) && !repeat && fav_fold(a == A_RIGHT)) {
+                /* Favourites: Left collapses / Right expands (done in fav_fold) */
+            } else if (menu_page == PG_MAIN && !repeat && main_fold(a == A_RIGHT)) {
+                /* LOCAL / ONLINE: heading open/shut, Left on an OFF receiver shuts its section */
+            } else if (menu_page == PG_MAIN) { /* LOCAL / ONLINE master power: Left OFF, Right ON */
                 menu_item it[MENU_MAX];
                 int n = build_menu(it);
                 if (!repeat && menu_sel < n) {
@@ -5508,14 +5912,14 @@ static void do_action(int a, int repeat)
                 if (menu_sel < n && (it[menu_sel].kind == MI_SQL_LO || it[menu_sel].kind == MI_SQL_HI))
                     settings_item(it[menu_sel].kind, 0, a == A_RIGHT ? 1 : -1);
             } else if ((menu_page == PG_SETTINGS || menu_page == PG_WIFI || menu_page == PG_BT ||
-                        menu_page == PG_AIRPODS || menu_page == PG_STT) && !repeat) {
+                        menu_page == PG_AIRPODS || menu_page == PG_STT || menu_page == PG_DEBUG) && !repeat) {
                 menu_item it[MENU_MAX];
                 int n = build_menu(it);
                 if (menu_sel < n) {
                     int k = it[menu_sel].kind;
                     /* only the on/off style items; Left/Right never connect or open pages */
-                    if (k == MI_CLOCK || k == MI_TIMESYNC || k == MI_TOASTS || k == MI_AUTORC || k == MI_RC_TRIES ||
-                        k == MI_SSH || k == MI_MONITOR || k == MI_BUTTONS || k == MI_WIFI_POWER || k == MI_BT_POWER || k == MI_BT_SOUND ||
+                    if (k == MI_CLOCK || k == MI_TIMESYNC || k == MI_TOASTS || k == MI_VOLOSD || k == MI_SCRTIMER || k == MI_AUTORC || k == MI_RC_TRIES ||
+                        k == MI_SSH || k == MI_MONITOR || k == MI_MON_MUTE || k == MI_BUTTONS || k == MI_WIFI_POWER || k == MI_BT_POWER || k == MI_BT_SOUND ||
                         k == MI_AP_MODE || k == MI_AP_CA || k == MI_STT_ON || k == MI_STT_SIZE)
                         settings_item(k, it[menu_sel].arg, a == A_RIGHT ? 1 : -1);
                 }
@@ -5543,6 +5947,7 @@ static void do_action(int a, int repeat)
 
 static void set_pressed(int a, int down)
 {
+    if (!down != !pressed[a]) last_input = SDL_GetTicks(); /* a real press / release: screen off timer starts again */
     if (down && !pressed[a]) {
         pressed[a] = 1;
         press_time[a] = repeat_time[a] = SDL_GetTicks();
@@ -5552,7 +5957,7 @@ static void set_pressed(int a, int down)
         pressed[a] = 0;
         if (wake_hold) { /* wake gesture over once every button is up */
             int any = 0;
-            for (int i = 0; i < A_COUNT; i++) any |= pressed[i];
+            for (int i = 0; i < A_ALL; i++) any |= pressed[i];
             if (!any) wake_hold = 0;
         }
         int f = ctl_release(a);
@@ -5613,15 +6018,47 @@ static void bias_poll(void)
     if (!quit && !screen_off && is_rtl()) rtl_control(FN_BIAS, 0);
 }
 
+/* Right stick (RG35XX H, 4 axes; the Plus has only 3 and never gets here): its four
+ * directions are buttons of their own (A_RS_*), bound in Settings > Controls (default:
+ * Up/Down = noise filter, Left/Right = squelch). Axis 2 = left/right, axis 3 = up/down. */
+static int rstick_d, rstick_ok; /* bits 1 up, 2 down, 4 left, 8 right */
+
+static void rstick_axis(int axis, int v)
+{
+    int d = rstick_d;
+    if (ctl.rs_off) v = 0; /* Right stick OFF (Settings > Controls) */
+    if (axis == 2) d = (d & ~12) | (v < -16000 ? 4 : 0) | (v > 16000 ? 8 : 0);
+    else d = (d & ~3) | (v < -16000 ? 1 : 0) | (v > 16000 ? 2 : 0);
+    if (d & ~rstick_d) fprintf(stderr, "joy right stick axis %d = %d\n", axis, v);
+    rstick_d = d;
+    set_pressed(A_RS_UP, (d & 1) != 0);
+    set_pressed(A_RS_DOWN, (d & 2) != 0);
+    set_pressed(A_RS_LEFT, (d & 4) != 0);
+    set_pressed(A_RS_RIGHT, (d & 8) != 0);
+}
+
 static void process_repeat(void)
 {
+    ctl_poll(); /* RIGHT + Y + B + A held 2 s = reset all controls */
+    { /* Settings > Screen off timer: no button for that long -> screen off (waking is unchanged) */
+        Uint32 t = SDL_GetTicks();
+        static int was_off;
+        if (was_off && !screen_off) last_input = t; /* just woken (any way, e.g. the power key): count from now */
+        was_off = screen_off;
+        for (int a = 0; a < A_ALL; a++) if (pressed[a]) last_input = t; /* a held button counts */
+        if (st.scr_timer && !screen_off && t - last_input >= (Uint32)scr_timer_s[st.scr_timer] * 1000u) {
+            fprintf(stderr, "[screen] off after %d s without a button press (Settings > Screen off timer)\n",
+                    scr_timer_s[st.scr_timer]);
+            screen_set(0);
+        }
+    }
     fav_rx_poll();
     bias_poll();
     sql_change_poll(0);
     Uint32 now = SDL_GetTicks();
-    for (int a = 0; a < A_COUNT; a++) {
+    for (int a = 0; a < A_ALL; a++) {
         if (!pressed[a]) continue;
-        if (!(a <= A_DOWN || a == A_VOLUP || a == A_VOLDN)) {
+        if (!(a <= A_DOWN || a == A_VOLUP || a == A_VOLDN || (a >= A_LS_UP && a <= A_LS_RIGHT))) {
             /* other buttons repeat only for a function that repeats (Settings > Controls) */
             int f = ctl_popcnt(ctl.held) >= 2 ? ctl_find(ctl.held) : ctl_find(CTL_BIT(a));
             if (f < 0 || !(ctl_fns[f].flags & CTL_REPEAT)) continue;
@@ -5680,6 +6117,9 @@ static void handle_event(const SDL_Event *e)
         if (down) fprintf(stderr, "joy button %d down\n", e->jbutton.button); /* log only, not shown */
         int a = bm_action(e->jbutton.button); /* shared layout: Roms/APPS/buttons.cfg (btnmap.h) */
         if (a >= 0 && a < A_COUNT) set_pressed(a, down);
+        /* pressing a stick (RG35XX H): bindable in Settings > Controls > JOYSTICKS; that stick
+         * OFF there = its press does nothing too */
+        else if ((a == BM_L3 && !ctl.ls_off) || (a == BM_R3 && !ctl.rs_off)) set_pressed(a, down);
         break;
     }
     /* D-pad: the hat and the axes each keep their own state and a direction is held while
@@ -5687,7 +6127,7 @@ static void handle_event(const SDL_Event *e)
      * of a hat direction still held: the save-station combo never saw the D-pad. */
     case SDL_JOYHATMOTION:
     case SDL_JOYAXISMOTION: {
-        static int hat_d, axis_d; /* bits 1 up, 2 down, 4 left, 8 right */
+        static int hat_d, axis_d, ls_d, ls_own; /* bits 1 up, 2 down, 4 left, 8 right; ls_own = sent as L-STICK */
         if (e->type == SDL_JOYHATMOTION) {
             int v = e->jhat.value, d = 0;
             if (v & SDL_HAT_UP) d |= 1;
@@ -5697,12 +6137,32 @@ static void handle_event(const SDL_Event *e)
             if (d && d != hat_d) fprintf(stderr, "joy hat %d\n", v); /* log only */
             hat_d = d;
         } else {
-            int v = e->jaxis.value, d = axis_d;
+            int v = e->jaxis.value, d = ls_d;
+            if (rstick_ok && ctl.ls_off && e->jaxis.axis < 2) v = 0; /* H: Left stick OFF (Settings > Controls) */
             if (e->jaxis.axis == 0) d = (d & ~12) | (v < -16000 ? 4 : 0) | (v > 16000 ? 8 : 0);
             else if (e->jaxis.axis == 1) d = (d & ~3) | (v < -16000 ? 1 : 0) | (v > 16000 ? 2 : 0);
-            else break;
-            if (d != axis_d && (d & ~axis_d)) fprintf(stderr, "joy axis %d = %d\n", e->jaxis.axis, v);
-            axis_d = d;
+            else {
+                if (rstick_ok && (e->jaxis.axis == 2 || e->jaxis.axis == 3)) rstick_axis(e->jaxis.axis, v);
+                break;
+            }
+            if (d != ls_d && (d & ~ls_d)) fprintf(stderr, "joy axis %d = %d\n", e->jaxis.axis, v);
+            /* RG35XX H left stick: on the radio screen (and in Settings > Controls, to bind it) each
+             * direction is its own L-STICK button; elsewhere (menus, lists, song page) it is the D-pad.
+             * A direction is let go as the same kind it was pressed as. */
+            static const int lsa[4] = { A_LS_UP, A_LS_DOWN, A_LS_LEFT, A_LS_RIGHT };
+            for (int k = 0; k < 4; k++) {
+                int bit = 1 << k, now = (d & bit) != 0, was = (ls_d & bit) != 0;
+                if (now && !was) {
+                    if (rstick_ok && (ctl.open || (cur_screen() == 0 && !song_open))) ls_own |= bit;
+                    else ls_own &= ~bit;
+                }
+                if (ls_own & bit) {
+                    set_pressed(lsa[k], now);
+                    if (!now) ls_own &= ~bit;
+                }
+            }
+            ls_d = d;
+            axis_d = d & ~ls_own;
         }
         int d = hat_d | axis_d;
         set_pressed(A_UP, (d & 1) != 0);
@@ -5763,14 +6223,20 @@ static void battery_update(void)
     if (read_sys(bat_dir, "status", v, sizeof v) == 0) bat_charging = !strcmp(v, "Charging") || !strcmp(v, "Full");
 }
 
-static void draw_battery(int right, int y)
+/* left = first x the battery may use (BW/STEP frame edge + gap): when "100%" plus the
+ * full 28 px icon would not fit, the icon gets shorter (min 18 px), then the
+ * icon-text gap shrinks (6 -> 4), so it never touches the frame */
+static void draw_battery(int right, int y, int left)
 {
     if (bat_pct < 0) return;
     char t[16];
     snprintf(t, sizeof t, "%d%%", bat_pct);
     int tw = text_w(t, 2);
-    int bw = 28, bh = 14;
-    int bx = right - bw - 3 - 6 - tw;
+    int bw = 28, bh = 14, gap = 6;
+    int room = right - tw - 3 - left; /* for icon + gap */
+    if (bw + gap > room) bw = room - gap;
+    if (bw < 18) { bw = 18; gap = room - bw; if (gap < 4) gap = 4; }
+    int bx = right - bw - 3 - gap - tw;
     uint32_t c = bat_charging ? C_ACCENT : bat_pct <= 15 ? C_BAD : bat_pct <= 30 ? C_WARN : C_GOOD;
     /* outline + terminal */
     fill(bx, y, bw, 1, C_DIM);
@@ -6270,7 +6736,7 @@ static void draw_header(void)
     text(440, 10, 2, C_GOOD, buf);
     /* orange while ATS is on: Left/Right jump between stations, the step is not used */
     text(440, 28, 2, ats_on ? C_WARN : C_GOOD, sbuf);
-    draw_battery(W - 6, 6);
+    draw_battery(W - 6, 6, frame_right + 6);
     draw_bt_battery(show_str ? W - 3 - 23 - 4 : W - 3, 28, frame_right + 4); /* (STR to its right when shown) */
 
     /* S-meter: segmented LED bar. 45 segments: S0..S9 = 27 (3 per S-unit, 2 dB
@@ -6436,7 +6902,8 @@ static void draw_spectrum(void)
         if (gs >= 1) snprintf(lb, sizeof lb, "%.0f", g);
         else snprintf(lb, sizeof lb, "%.1f", g);
         int tw = text_w(lb, 1);
-        if (x - tw / 2 > 0 && x + tw / 2 < W) text(x - tw / 2, SCALE_Y + 4, 1, C_DIM, lb);
+        if (x - tw / 2 > 0 && x + tw / 2 < W) text(x - tw / 2, SCALE_Y + 4, 1, C_TEXT, lb); /* white: easy to read, and stands apart from the
+                                                                    * yellow / orange station markers in the same strip */
     }
 
     float lo = floor_db - 10, hi = floor_db + 70;
@@ -6596,6 +7063,54 @@ static void uf_draw(int x, int y, int hs, uint32_t col, uint32_t cp)
                 fill(px, py, pw, ph, col);
             }
     }
+}
+
+/* one line in the Unicode font at 1x (keeps lower case: commands must be typed as shown);
+ * without stt/unifont.bin the small font is used (capitals only) */
+static void uf_line(int x, int y, uint32_t col, const char *s)
+{
+    if (!uf_load()) { text(x, y + 4, 1, col, s); return; }
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        uf_draw(x, y, 2, col, cp);
+        x += uf_w(cp);
+    }
+}
+
+/* Settings > Debugging > How to connect from a PC */
+static void draw_howto(void)
+{
+    char ip[48], l_ssh[96], l_mon[128], l_keys[64];
+    remote_ip(ip, sizeof ip);
+    const char *ipt = ip[0] ? ip : "<device IP>";
+    if (howto_port == 22) snprintf(l_ssh, sizeof l_ssh, "     ssh root@%s", ipt);
+    else snprintf(l_ssh, sizeof l_ssh, "     ssh -p %d root@%s", howto_port, ipt);
+    snprintf(l_mon, sizeof l_mon, "Live monitor: in a browser open  http://%s:%d/?pin=%s", ipt, REMOTE_WEB_PORT, st.remote_pin);
+    snprintf(l_keys, sizeof l_keys, "Keys in authorized_keys now: %d%s", howto_keys, howto_keys ? "" : "  (nobody can log in yet)");
+    struct { const char *s; uint32_t c; } L[] = {
+        { "1. On the PC, make a key once (Windows / macOS / Linux terminal):", C_TEXT },
+        { "     ssh-keygen -t ed25519", C_FREQ },
+        { "   Press Enter at each question. It makes id_ed25519 (keep it private)", C_DIM },
+        { "   and id_ed25519.pub in the .ssh folder of your user folder.", C_DIM },
+        { "2. Open id_ed25519.pub in a text editor, copy its one line into", C_TEXT },
+        { "     RG35xxSDR/ssh/authorized_keys", C_FREQ },
+        { "   on this device (FTP, or the SD card in a PC). One line per PC.", C_DIM },
+        { "3. Turn \"SSH server\" ON on the Debugging page.", C_TEXT },
+        { "4. On the PC, connect with:", C_TEXT },
+        { l_ssh, C_FREQ },
+        { "   Files: WinSCP / FileZilla (SFTP) or scp, with the same key.", C_DIM },
+        { "No passwords: a PC whose key is not in the file is refused.", C_WARN },
+        { l_keys, howto_keys ? C_GOOD : C_WARN },
+        { l_mon, C_DIM },
+        { "   Its SOUND button plays the radio on the PC (about 0.3 s behind).", C_DIM },
+    };
+    int n = (int)(sizeof L / sizeof L[0]);
+    int x = 16, y = 40, w = W - 32, h = 52 + n * 18 + 26;
+    fill(x, y, w, h, C_PANEL);
+    fill(x, y, w, 2, C_ACCENT);
+    text(x + 14, y + 12, 2, C_ACCENT, "HOW TO CONNECT FROM A PC (SSH)");
+    for (int i = 0; i < n; i++) uf_line(x + 12, y + 40 + i * 18, L[i].c, L[i].s);
+    text(x + 14, y + h - 16, 1, C_DIM, "A / B CLOSE");
 }
 
 static int uf_word_w(const char *s, int len)
@@ -6996,7 +7511,172 @@ static void draw_rtl_row(void)
     }
 }
 
-static void draw_bar(void)
+/* ---- listeners on the receiver: "two people  users/max" in the bottom bar ----
+ * KiwiSDR: asked every 5 s over the sound connection, like its own web page (kiwi_users; was
+ * its /status page every 30 s - lagged, said 1/8 while user_cb showed 2). SpyServer: the protocol has no
+ * count - the airspy.com directory has it (currentClientCount / maxClients), every 90 s.
+ * OpenWebRX: the receiver says "clients" itself whenever it changes; it has no maximum.
+ * Until the first answer the count from the receiver list (when it was opened) is shown. */
+static struct {
+    pthread_mutex_t m;
+    char host[200];
+    int port, tls, net, on;
+    unsigned gen;
+    int users, max;
+    int started;
+} rxu = { .m = PTHREAD_MUTEX_INITIALIZER, .users = -1, .max = -1 };
+
+static void *rxu_thread(void *arg)
+{
+    (void)arg;
+    unsigned done_gen = 0;
+    Uint32 next = 0;
+    for (;;) {
+        SDL_Delay(1000);
+        char host[200];
+        int port, tls, net, on;
+        unsigned gen;
+        pthread_mutex_lock(&rxu.m);
+        snprintf(host, sizeof host, "%s", rxu.host);
+        port = rxu.port; tls = rxu.tls; net = rxu.net; on = rxu.on; gen = rxu.gen;
+        pthread_mutex_unlock(&rxu.m);
+        if (!on) continue;
+        Uint32 now = SDL_GetTicks();
+        if (gen != done_gen) { done_gen = gen; next = now + 2000; } /* a new receiver: ask soon */
+        if ((Sint32)(now - next) < 0) continue;
+        int u = -1, mx = -1, ok = 0;
+        char *body = NULL, err[160];
+        size_t len = 0;
+        (void)tls;
+        if (net == NET_SPY) { /* (KiwiSDR: not polled here - kiwi.c asks over its connection) */
+            if (http_get("airspy.com", 443, "/directory/status.json", 1, &body, &len, NULL, err, sizeof err) >= 0 && body) {
+                dir_entry *e = NULL;
+                int n = dir_parse_spy(body, &e, 0, 0);
+                for (int i = 0; i < n; i++)
+                    if (!strcasecmp(e[i].host, host) && e[i].port == port) { u = e[i].users; mx = e[i].users_max; ok = 1; break; }
+                free(e);
+            }
+            next = now + (ok ? 90000 : 120000);
+            if (getenv("SDR_SPY_FAKE_LIST")) { u = atoi(getenv("SDR_SPY_FAKE_LIST")); ok = 1; } /* dev aid: the list says */
+        } else next = now + 60000;
+        free(body);
+        if (getenv("SDR_USERS_DEBUG")) fprintf(stderr, "[users] %s:%d -> %d/%d%s\n", host, port, u, mx, ok ? "" : " (no answer)");
+        if (!ok) continue; /* keep what is shown */
+        pthread_mutex_lock(&rxu.m);
+        if (rxu.gen == gen) { rxu.users = u; rxu.max = mx; }
+        pthread_mutex_unlock(&rxu.m);
+    }
+    return NULL;
+}
+
+/* UI thread, every frame: which receiver to ask about (connected KiwiSDR / SpyServer only) */
+static void rxu_follow(int connected)
+{
+    int net = st.server.net, on = connected && (net == NET_KIWI || net == NET_SPY);
+    pthread_mutex_lock(&rxu.m);
+    rxu.on = on;
+    if (on && (strcmp(rxu.host, st.server.host) || rxu.port != st.server.port || rxu.net != net)) {
+        snprintf(rxu.host, sizeof rxu.host, "%s", st.server.host);
+        rxu.port = st.server.port;
+        rxu.tls = st.server.tls;
+        rxu.net = net;
+        rxu.gen++;
+        rxu.users = rxu.max = -1;
+        directory *d = dir_of(net); /* the count from the receiver list, until the receiver answers */
+        dir_lock(d);
+        for (int i = 0; i < d->n; i++)
+            if (!strcasecmp(d->e[i].host, st.server.host) && d->e[i].port == st.server.port) {
+                rxu.users = d->e[i].users;
+                rxu.max = d->e[i].users_max;
+                break;
+            }
+        dir_unlock(d);
+    }
+    if (on && !rxu.started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, rxu_thread, NULL) == 0) { pthread_detach(t); rxu.started = 1; }
+    }
+    pthread_mutex_unlock(&rxu.m);
+}
+
+/* users now (and the maximum, or -1); 0 = nothing known */
+static int rx_users(int *u, int *mx)
+{
+    *u = *mx = -1;
+    if (is_owrx()) {
+        owrx_info in;
+        owrx_get_info(O, &in);
+        if (in.clients > 0) *u = in.clients;
+    } else if (st.server.net == NET_KIWI || is_spy()) {
+        pthread_mutex_lock(&rxu.m); /* SpyServer: the list; KiwiSDR: the list until it answers */
+        *u = rxu.users;
+        *mx = rxu.max;
+        pthread_mutex_unlock(&rxu.m);
+        if (st.server.net == NET_KIWI) { /* live: asked every 5 s on the sound connection */
+            int km, ku = kiwi_users(K, &km);
+            if (ku >= 0) { *u = ku; if (km > 0) *mx = km; }
+        }
+    }
+    if (is_spy()) {
+        /* the airspy.com list lags (each server reports now and then): H 2026-12-22, Japan showed
+         * 1/2 while another listener held the radio and this device could not change band. What
+         * the server itself says now wins: connected = this device listens; no control = someone
+         * else holds the radio, so at least 2 of us */
+        double lo, hi;
+        int chg, shared = spy_shared(&lo, &hi), ctl = rtl_spy_control(R, &chg);
+        /* the other way round - H log 2026-12-22, Japan: "control LOST" then at once "control
+         * GAINED" (the other listener came and left); icon green but still 2/2 from the list.
+         * Control coming back to this device = the one who held it has gone: one fewer than
+         * shown, kept until the list itself reports a new number. Goes by the server's change
+         * counter, not by frames seen shared (LOST + GAINED can fall between two frames). */
+        static int chg_seen = -1, shown = -1, ovr = -1, ovr_list = -2;
+        static unsigned gen_seen;
+        unsigned g;
+        pthread_mutex_lock(&rxu.m);
+        g = rxu.gen;
+        int listu = rxu.users;
+        pthread_mutex_unlock(&rxu.m);
+        if (g != gen_seen) { gen_seen = g; chg_seen = -1; shown = -1; ovr = -1; } /* another receiver */
+        if (ctl >= 0) {
+            if (chg_seen >= 0 && chg != chg_seen && ctl == 1) {
+                int before = shown > listu ? shown : listu; /* (LOST + GAINED unseen: the list's count) */
+                ovr = before > 1 ? before - 1 : 1;
+                ovr_list = listu;
+                fprintf(stderr, "[users] control came back: the other listener left - showing %d until the list updates\n", ovr);
+            }
+            chg_seen = chg;
+        }
+        if (ovr >= 0 && listu != ovr_list) ovr = -1; /* the list has caught up */
+        if (ovr >= 0) *u = ovr;
+        int floor = shared ? 2 : ctl >= 0 ? 1 : 0;
+        if (*u < floor) *u = floor;
+        shown = *u;
+    } else if (*u == 0) *u = 1; /* KiwiSDR list snapshot from before this device joined */
+    return *u >= 0;
+}
+
+/* two people, 15 x 13 px: the one behind up-right, the front one with a gap round it;
+ * one person (only this device listening): a single figure in the same box */
+static void draw_people(int x, int y, uint32_t c, uint32_t bg, int single)
+{
+    for (int pass = single ? 2 : 0; pass < 3; pass++) {
+        int cx = pass == 0 ? x + 10 : single ? x + 8 : x + 5, cy = pass == 0 || single ? y + 1 : y + 2;
+        int h = pass == 1; /* the gap: the front person 1 px fatter in the background colour */
+        uint32_t col = pass == 1 ? bg : c;
+        fill(cx - 1 - h, cy - h, 3 + 2 * h, 1 + h, col);      /* head */
+        fill(cx - 2 - h, cy + 1, 5 + 2 * h, 3, col);
+        fill(cx - 1 - h, cy + 4, 3 + 2 * h, 1 + h, col);
+        fill(cx - 2 - h, cy + 6 - h, 5 + 2 * h, 1 + h, col); /* shoulders */
+        fill(cx - 4 - h, cy + 7, 9 + 2 * h, 4 + h, col);     /* body */
+    }
+}
+
+static void draw_vol_bar(int x, uint32_t now);
+static int vol_osd_alpha(uint32_t now);
+
+/* osd = 1: the volume indicator layout (see draw_vol_bar): country, volume, time - the receiver
+ * name, listeners and the date make room for it */
+static void draw_bar_base(int osd)
 {
     fill(0, BAR_Y, W, BAR_H, C_PANEL);
     char msg[160], buf[200];
@@ -7019,8 +7699,11 @@ static void draw_bar(void)
         c = C_WARN;
         fill(8, BAR_Y + 8, 8, 8, c);
     }
-    else if (s == KIWI_CONNECTED) snprintf(buf, sizeof buf, "%.40s", st.server.name);
-    else snprintf(buf, sizeof buf, "%.60s", msg);
+    else if (s == KIWI_CONNECTED) snprintf(buf, sizeof buf, "%s", st.server.name); /* (whole: it scrolls) */
+    else if (s == KIWI_ERROR && rc_never_up && rc_unreachable(msg)) /* (see rc_never_up) */
+        snprintf(buf, sizeof buf, "%.60s does not answer - its owner's router lets no visitors in. Pick another receiver",
+                 st.server.name[0] ? st.server.name : st.server.host);
+    else snprintf(buf, sizeof buf, "%s", msg);
 
     /* right side: volume briefly, otherwise MUTE and the clock */
     char right[64] = "", clock_s[40] = "";
@@ -7039,31 +7722,150 @@ static void draw_bar(void)
                      h12, tm.tm_min, tm.tm_sec, tm.tm_hour < 12 ? "AM" : "PM");
     }
     uint32_t rc = C_TEXT;
-    if (vol_time && now - vol_time < 2000) snprintf(right, sizeof right, "VOL %d", st.vol);
+    /* Volume indicator ON: the time stays, the date goes while it shows; mute is its crossed-out
+     * speaker. OFF: "VOL nn" for 2 s and the word MUTE, as before. */
+    const char *tp = strstr(clock_s, "  "); /* "TUE 22 DEC  20:21:33" -> the time part */
+    if (!st.vol_osd && vol_time && now - vol_time < 2000) snprintf(right, sizeof right, "VOL %d", st.vol);
+    else if (osd && tp) snprintf(right, sizeof right, "%s", tp + 2);
     else snprintf(right, sizeof right, "%s", clock_s);
     int rx = W - 8 - text_w(right, 2);
-    if (st.muted) {
+    if (osd) {
+        rxu_follow(s == KIWI_CONNECTED); /* (the listeners count keeps following while hidden) */
+        text(rx, BAR_Y + 6, 2, rc, right);
+        enum { VW = 287 }; /* draw_vol_bar's width */
+        int lx = 22, vx;
+        if (s == KIWI_CONNECTED && !conn_pending && st.server.country[0])
+            lx = text_marquee(lx, BAR_Y + 6, 2, C_FREQ, st.server.country, rx - 24 - VW - 16 - lx, 1) + 16;
+        vx = (lx - 16 + rx) / 2 - VW / 2; /* centred (user) in the room between the country and the time */
+        if (vx < lx) vx = lx;
+        if (vx + VW > rx - 24) vx = rx - 24 - VW;
+        draw_vol_bar(vx, now);
+        return;
+    }
+    if (st.muted && !st.vol_osd) {
         rx -= text_w("MUTE  ", 2);
         text(rx, BAR_Y + 6, 2, C_WARN, "MUTE");
     }
     /* lock is shown in the header only */
     text(W - 8 - text_w(right, 2), BAR_Y + 6, 2, rc, right);
+    { /* listeners: people + "users/max" (OpenWebRX: users only); one person = only this device.
+       * Green = this device controls its tuning (KiwiSDR / OpenWebRX always, SpyServer when it
+       * holds the radio); orange = a SpyServer where another listener controls the radio (tuning
+       * limited - with pop-ups OFF this is the only sign). The user's colours, 2026-12-22 (the
+       * earlier grey normal / red full are gone). Before the clock; the name stops before it. */
+        rxu_follow(s == KIWI_CONNECTED);
+        double lo, hi;
+        int u, mx, shared = s == KIWI_CONNECTED && spy_shared(&lo, &hi);
+        int known = s == KIWI_CONNECTED && rx_users(&u, &mx);
+        if (known || shared) {
+            char us[24] = "";
+            if (known && mx > 0) snprintf(us, sizeof us, "%d/%d", u, mx);
+            else if (known) snprintf(us, sizeof us, "%d", u);
+            uint32_t uc = shared ? C_WARN : C_GOOD;
+            int tw = us[0] ? text_w(us, 2) : 0;
+            int bx = rx - 16 - tw - (tw ? 5 : 0) - 15;
+            draw_people(bx, BAR_Y + 5, uc, C_PANEL, known && u <= 1 && !shared);
+            if (tw) text(bx + 15 + 5, BAR_Y + 6, 2, uc, us);
+            rx = bx;
+        }
+    }
 
-    /* left: country + receiver name (or status), shortened so it never runs
-     * into the right side */
+    /* left: country + receiver name (or status). Both stop before the clock / MUTE; a name
+     * too long for the room scrolls back and forth (it was cut off, or ran under the clock) */
     int lx = 22;
     if (s == KIWI_CONNECTED && !conn_pending && st.server.country[0]) {
-        char cn[25];
-        snprintf(cn, sizeof cn, "%s", st.server.country);
-        int cmax = (rx - 12 - lx) / 12 / 2; /* country gets at most half the room */
-        if (cmax < 3) cmax = 3;
-        if ((int)strlen(cn) > cmax) cn[cmax] = 0;
-        lx = text(lx, BAR_Y + 6, 2, C_FREQ, cn) + 12;
+        int cmaxw = (rx - 12 - lx) / 2; /* country gets at most half the room */
+        lx = text_marquee(lx, BAR_Y + 6, 2, C_FREQ, st.server.country, cmaxw, 1) + 12;
     }
-    int maxc = (rx - 12 - lx) / 12;
-    if (maxc < 4) maxc = 4;
-    if ((int)strlen(buf) > maxc) buf[maxc] = 0;
-    text(lx, BAR_Y + 6, 2, C_TEXT, buf);
+    text_marquee(lx, BAR_Y + 6, 2, C_TEXT, buf, rx - 28 - lx, 1); /* clear gap before the clock */
+}
+
+/* ---------- volume indicator (user 2026-12-22) ----------
+ * In the bar, on one line with the country and the time: it takes the receiver name's place
+ * (the name, listeners and date are hidden while it shows). Square, no box: speaker icon,
+ * 20 bars of 5 % - white = level, grey = the rest - and the number. Shown while VOL is pressed /
+ * held, 1.5 s after the last change, then a 0.2 s cross-fade back; while muted it stays, the
+ * speaker grey and crossed out in red, the bars grey. Headphones icon = Bluetooth output.
+ * A VOL press at 100 blinks the top bar off, at 0 the bottom bar on.
+ * Settings > Volume overlay OFF = the old "VOL nn" / MUTE text. */
+static int vol_osd_alpha(uint32_t now)
+{
+    if (!st.vol_osd) return 0;
+    if (st.muted) return 255;
+    if (!vol_time) return 0;
+    Uint32 t = now - vol_time;
+    return t < 1500 ? 255 : t < 1700 ? 255 - (int)((t - 1500) * 255 / 200) : 0;
+}
+
+static void draw_bits(int x, int y, const char *const *rows, int nr, uint32_t c)
+{
+    for (int j = 0; j < nr; j++)
+        for (int i = 0; rows[j][i]; i++)
+            if (rows[j][i] == '#') fill(x + i, y + j, 1, 1, c);
+}
+
+static void draw_vol_bar(int x, uint32_t now)
+{
+    int muted = st.muted, bt = out_bt || bt_pa != NULL;
+    uint32_t ic = muted ? C_DIM : C_TEXT;
+    int iy = BAR_Y + 6; /* the bar's text row: 14 px */
+    if (bt) {
+        static const char *const hp[] = {
+            "....######....", "..##......##..", ".#..........#.", ".#..........#.", "#............#",
+            "#............#", "#............#", "###........###", "####......####", "####......####",
+            "####......####", "####......####", ".##........##." };
+        draw_bits(x + 1, iy, hp, 13, ic);
+    } else {
+        static const char *const sp[] = {
+            "......#", ".....##", "....###", "#######", "#######", "#######", "#######",
+            "#######", "#######", "#######", "....###", ".....##", "......#" };
+        draw_bits(x, iy, sp, 13, ic);
+        int waves = muted || st.vol == 0 ? 0 : st.vol <= 50 ? 1 : 2;
+        for (int w = 0; w < waves; w++) { /* sound waves right of the cone */
+            double r = w ? 8.5 : 5.0;
+            for (int dy = -7; dy <= 7; dy++)
+                for (int dx = 2; dx <= 10; dx++) {
+                    double d = sqrt((double)dx * dx + (double)dy * dy);
+                    if (fabs(d - r) <= 0.75 && abs(dy) <= r * 0.72) fill(x + 5 + dx, iy + 6 + dy, 1, 1, C_TEXT);
+                }
+        }
+    }
+    if (muted) { /* crossed out in red */
+        int len = bt ? 16 : 11;
+        for (int t = 0; t <= 32; t++) fill(x - 2 + len * t / 32, iy - 1 + 14 * t / 32, 2, 2, C_BAD);
+    }
+    const uint32_t on = muted ? C_DIM : C_TEXT, off = muted ? 0xFF262F3Au : 0xFF3A4654u;
+    int bx = x + 26, n = (st.vol + 2) / 5;
+    int blink = vol_limit_time && now - vol_limit_time < 300;
+    for (int i = 0; i < 20; i++) {
+        uint32_t c = i < n ? on : off;
+        if (blink && st.vol >= 100 && i == 19) c = off;
+        if (blink && st.vol <= 0 && i == 0) c = on;
+        fill(bx + i * 11, iy, 8, 14, c);
+    }
+    char num[8];
+    snprintf(num, sizeof num, "%d", st.vol);
+    text(bx + 20 * 11 - 3 + 12, iy, 2, muted ? C_DIM : C_TEXT, num); /* right after the bars */
+}
+
+static void draw_bar(void)
+{
+    uint32_t now = SDL_GetTicks();
+    int a = vol_osd_alpha(now);
+    if (a <= 0) { draw_bar_base(0); return; }
+    if (a >= 255) { draw_bar_base(1); return; }
+    static uint32_t base[W * BAR_H]; /* fading out: mix the volume layout into the normal bar */
+    draw_bar_base(0);
+    memcpy(base, fb + BAR_Y * W, sizeof base);
+    draw_bar_base(1);
+    uint32_t *p = fb + BAR_Y * W;
+    for (int i = 0; i < W * BAR_H; i++) {
+        uint32_t v = p[i], b = base[i];
+        uint32_t r = (((v >> 16) & 255) * a + ((b >> 16) & 255) * (255 - a)) / 255;
+        uint32_t g = (((v >> 8) & 255) * a + ((b >> 8) & 255) * (255 - a)) / 255;
+        uint32_t bl = ((v & 255) * a + (b & 255) * (255 - a)) / 255;
+        p[i] = 0xFF000000u | (r << 16) | (g << 8) | bl;
+    }
 }
 
 /* Controls Help: built from the live button mapping (Settings > Controls, controls.cfg),
@@ -7072,7 +7874,9 @@ static void help_keys(int f1, int f2, char *out, size_t n)
 {
     /* modifiers first, the d-pad last: "SELECT+LEFT/RIGHT", "A+UP/DOWN" */
     static const int order[] = { BM_SELECT, BM_MENU, BM_START, BM_L1, BM_R1, BM_L2, BM_R2, BM_A, BM_B, BM_X, BM_Y,
-                                 BM_UP, BM_DOWN, BM_LEFT, BM_RIGHT };
+                                 BM_UP, BM_DOWN, BM_LEFT, BM_RIGHT,
+                                 CTL_LS_UP, CTL_LS_DOWN, CTL_LS_LEFT, CTL_LS_RIGHT, BM_L3,
+                                 CTL_RS_UP, CTL_RS_DOWN, CTL_RS_LEFT, CTL_RS_RIGHT, BM_R3 };
     unsigned m1 = ctl.bind[f1], m2 = f2 >= 0 ? ctl.bind[f2] : 0;
     char a[48] = "", b[48] = "", c[48] = "";
     unsigned com = f2 >= 0 ? m1 & m2 : 0, d1 = m1 & ~com, d2 = m2 & ~com;
@@ -7083,10 +7887,12 @@ static void help_keys(int f1, int f2, char *out, size_t n)
         for (size_t i = 0; i < sizeof order / sizeof order[0]; i++)
             if (m & CTL_BIT(order[i])) {
                 size_t l = strlen(dst);
-                snprintf(dst + l, 48 - l, "%s%s", l ? "+" : "", bm_labels[order[i]]);
+                snprintf(dst + l, 48 - l, "%s%s", l ? "+" : "", ctl_blabel(order[i]));
             }
     }
     if (f2 < 0) snprintf(out, n, "%s", m1 ? a : "NOT SET");
+    else if (pair_ok && b[1] == '-' && !strncmp(b + 1, "-STICK ", 7) && !strncmp(c + 1, "-STICK ", 7) && b[0] == c[0])
+        snprintf(out, n, "%s%s%cS %s/%s", a, a[0] ? "+" : "", b[0], b + 8, c + 8); /* "RS LEFT/RIGHT", "LS UP/DOWN" (fits) */
     else if (pair_ok) snprintf(out, n, "%s%s%s/%s", a, a[0] ? "+" : "", b, c);
     else snprintf(out, n, "%s / %s", m1 ? a : "NOT SET", m2 ? b : "NOT SET");
 }
@@ -7117,6 +7923,15 @@ static void draw_help(void)
         { FN_NR_DN, FN_NR_UP, NULL, "NOISE FILTER NR 0-5" },
         { FN_STEREO, -1, NULL, "FM STEREO / MONO (WFM)" },
         { FN_MUTE, -1, NULL, "MUTE" },
+        /* f1 -9: shown only while some stick line is (RG35XX H, a stick ON) */
+        { -9, -1, NULL, "JOYSTICKS" },
+        { FN_LS_TUNE_DN, FN_LS_TUNE_UP, NULL, "TUNE" },
+        { FN_LS_STEP_UP, FN_LS_STEP_DN, NULL, "TUNING STEP BIGGER/SMALLER" },
+        { FN_LS_WCLOCK, -1, NULL, "WORLD CLOCK / MAP" },
+        { FN_RS_SQL_DN, FN_RS_SQL_UP, NULL, "SQUELCH" },
+        { FN_RS_NR_DN, FN_RS_NR_UP, NULL, "NOISE FILTER" },
+        { FN_RS_SONG, -1, NULL, "SONG RECOGNITION" },
+        { -9, -1, "", "(ON/OFF: SETTINGS > CONTROLS)" },
         { -1, -1, NULL, "FAVOURITES" },
         { FN_FAV, -1, NULL, "SAVE RECEIVER TO FAVOURITES" },
         { FN_FAV_STN, -1, NULL, "SAVE STATION TO FAVOURITES" },
@@ -7137,10 +7952,14 @@ static void draw_help(void)
         { FN_PPM_DN, FN_PPM_UP, NULL, "PPM CORRECTION -1 / +1" },
         { FN_BIAS, -1, NULL, "BIAS-T ON/OFF (ASKS BEFORE ON)" },
         { -1, -1, NULL, "CONTROLS" },
-        { -1, -1, "RIGHT+B+A", "RESET ALL CONTROLS TO DEFAULT" },
+        { -1, -1, "RIGHT+Y+B+A", "HOLD 2 S: RESET ALL CONTROLS" },
         { -1, -1, "", "CHANGE THEM: SETTINGS > CONTROLS" },
     };
-    const int n = (int)(sizeof L / sizeof L[0]);
+    /* stick lines only for a stick that is there and ON; the JOYSTICKS heading only with one of them */
+    static hl Lv[sizeof L / sizeof L[0]];
+    int n = 0, sticks = !ctl_row_hidden(FN_LS_TUNE_DN) || !ctl_row_hidden(FN_RS_SQL_DN);
+    for (size_t i = 0; i < sizeof L / sizeof L[0]; i++)
+        if (L[i].f1 == -9 ? sticks : !(L[i].f1 >= 0 && ctl_row_hidden(L[i].f1))) Lv[n++] = L[i];
     const int mw = 624, x = (W - mw) / 2, lh = 19, top = 8, foot = 24;
     const int vis = (H - top * 2 - 12 - foot) / lh;
     int maxs = n - vis > 0 ? n - vis : 0;
@@ -7151,7 +7970,7 @@ static void draw_help(void)
     fill(x, top, mw, 2, C_ACCENT);
     const int kx = x + 12, dx = x + 12 + 18 * 12; /* key column 18 characters */
     for (int i = 0; i < vis && help_scroll + i < n; i++) {
-        const hl *e = &L[help_scroll + i];
+        const hl *e = &Lv[help_scroll + i];
         int y = top + 10 + i * lh;
         if (e->f1 < 0 && !e->keys) { text(kx, y, 2, C_ACCENT, e->desc); continue; }
         char k[64];
@@ -7159,10 +7978,10 @@ static void draw_help(void)
         else help_keys(e->f1, e->f2, k, sizeof k);
         int unset = !strcmp(k, "NOT SET");
         int kw = text_w(k, 2);
-        if (kw > dx - kx - 8) { /* a long combo: smaller key text */
-            text(kx, y + 4, 1, unset ? C_DIM : C_FREQ, k);
+        if (kw > dx - kx - 8) { /* a long combo: smaller key text (still too long: scrolls) */
+            text_marquee(kx, y + 4, 1, unset ? C_DIM : C_FREQ, k, dx - kx - 8, 1);
         } else text(kx, y, 2, unset ? C_DIM : C_FREQ, k);
-        text(dx, y, 2, C_TEXT, e->desc);
+        text_marquee(dx, y, 2, C_TEXT, e->desc, x + mw - 10 - dx, 1); /* too long: scrolls back and forth */
     }
     int fy = H - top - foot + 4;
     fill(x, fy - 4, mw, 1, C_GRID);
@@ -7201,9 +8020,8 @@ static void draw_bandlist(void)
         uint32_t c = i == cur ? C_GOOD : i == bl_sel ? C_TEXT : 0xFFB8C4D0u; /* now playing: green */
         int rw = rng[0] ? text_w(rng, 2) : 0;
         int room = mw - 28 - 24 - (rw ? rw + 16 : 0);
-        while (nm[0] && text_w(nm, 2) > room) nm[strlen(nm) - 1] = 0; /* long server profile names */
         if (i == cur) text(x + 14, iy, 2, C_GOOD, ">");
-        text(x + 14 + 24, iy, 2, c, nm);
+        text_marquee(x + 14 + 24, iy, 2, c, nm, room, i == bl_sel); /* long server profile names: cut, scroll when selected */
         if (rw) text(x + mw - 14 - rw, iy, 2, i == cur ? C_GOOD : C_DIM, rng);
     }
     if (n > vis) { /* scroll bar */
@@ -7224,7 +8042,28 @@ static void draw_bandlist(void)
 static void draw_overlays(void)
 {
     Uint32 now = SDL_GetTicks();
-    if (band_msg_time && now - band_msg_time < 1500) {
+    if (spy_block_t && now - spy_block_t < 4000 && is_spy() && !menu_open && st.toasts) {
+        /* shared SpyServer (spy_blocked): a pop-up, so only with Pop-up messages ON (the user turned
+         * them off and saw it anyway); with them off the bottom bar's SHARED badge says it */
+        char l2[64];
+        if (spy_block_hi - spy_block_lo < 30e6)
+            snprintf(l2, sizeof l2, "TUNING ONLY %.2f - %.2f MHZ", spy_block_lo / 1e6, spy_block_hi / 1e6);
+        else snprintf(l2, sizeof l2, "TUNING ONLY %.0f - %.0f MHZ", spy_block_lo / 1e6, spy_block_hi / 1e6);
+        const char *l1 = "SHARED SPYSERVER";
+        const char *l3 = "ANOTHER LISTENER CONTROLS ITS RADIO";
+        const char *l4 = "TRY AGAIN LATER, OR PICK ANOTHER RECEIVER";
+        int bw = text_w(l1, 3);
+        if (text_w(l2, 2) > bw) bw = text_w(l2, 2);
+        if (text_w(l3, 1) > bw) bw = text_w(l3, 1);
+        if (text_w(l4, 1) > bw) bw = text_w(l4, 1);
+        int y = SPEC_Y + 30;
+        fill(W / 2 - bw / 2 - 14, y, bw + 28, 104, C_PANEL);
+        fill(W / 2 - bw / 2 - 14, y, bw + 28, 2, C_WARN);
+        text(W / 2 - text_w(l1, 3) / 2, y + 12, 3, C_WARN, l1);
+        text(W / 2 - text_w(l2, 2) / 2, y + 44, 2, C_TEXT, l2);
+        text(W / 2 - text_w(l3, 1) / 2, y + 70, 1, C_DIM, l3);
+        text(W / 2 - text_w(l4, 1) / 2, y + 84, 1, C_DIM, l4);
+    } else if (band_msg_time && now - band_msg_time < 1500) {
         /* dongle pages are "NAME n/m  RANGE": the name big, the range on a second
          * line (it used to be cut at 20 characters: "FM RADIO 5/8  97.8-1") */
         char nm[64], rng[48] = "";
@@ -7290,16 +8129,16 @@ static void draw_overlays(void)
         } else {
             int favfoot = menu_page == PG_FAVS || (menu_page == PG_MAIN && menu_sel < n && fav_area(it, menu_sel));
             text(x + 14, y + mh - 16, 1, C_DIM,
-                 favfoot ? (st.nlist || stn_n ? "A OPEN / TUNE   X SORT   L2 REMOVE   L2 + R2 CLEAR SECTION   B CLOSE"
+                 favfoot ? (st.nlist || stn_n ? "A OPEN/TUNE   LEFT/RIGHT CLOSE/OPEN   X SORT   L2 REMOVE   L2+R2 CLEAR   B CLOSE"
                                               : "SAVE: X + Y RECEIVER, UP + X + Y STATION   B CLOSE")
                  : menu_page == PG_CW ? "LEFT/RIGHT CHANGE   A SELECT   B / START BACK TO THE DECODER"
                  : menu_page == PG_SSTV ? "LEFT/RIGHT CHANGE   A SELECT   B / START BACK TO THE PICTURE"
                  : menu_page == PG_SQL ? "LEFT/RIGHT CHANGE (HOLD = FASTER)   A ON RESET   B BACK"
-                 : menu_page == PG_SETTINGS || menu_page == PG_STT ? "LEFT/RIGHT CHANGE   A SELECT / OPEN   B BACK"
+                 : menu_page == PG_SETTINGS || menu_page == PG_STT || menu_page == PG_DEBUG ? "LEFT/RIGHT CHANGE   A SELECT / OPEN   B BACK"
                  : menu_page == PG_WIFI ? "A CONNECT TO THE NETWORK   LEFT/RIGHT WI-FI OFF/ON   B BACK"
                  : menu_page == PG_BT ? "A PAIR / CONNECT / DISCONNECT (AIRPODS: OPEN)   L2 FORGET   B BACK"
                  : menu_page == PG_AIRPODS ? "LEFT/RIGHT NOISE CONTROL   A SELECT   B BACK"
-                                      : "A SELECT   LEFT/RIGHT RECEIVER OFF/ON   B CLOSE");
+                                      : "A SELECT   LEFT/RIGHT RECEIVER OFF/ON (OFF + LEFT: CLOSE SECTION)   B CLOSE");
         }
         fill(x, y, mw, 2, C_ACCENT);
         text(x + 14, y + 12, 2, C_ACCENT,
@@ -7307,7 +8146,7 @@ static void draw_overlays(void)
              : menu_page == PG_SSTV ? "SSTV SETTINGS" : menu_page == PG_SETTINGS ? "SETTINGS"
              : menu_page == PG_WIFI ? "WI-FI" : menu_page == PG_BT ? "BLUETOOTH"
              : menu_page == PG_AIRPODS ? "AIRPODS" : menu_page == PG_STT ? "SPEECH TO TEXT" : menu_page == PG_STT_LANG ? "LIVE CAPTION"
-             : menu_page == PG_SQL ? "SQUELCH PARAMETERS" : "MENU");
+             : menu_page == PG_SQL ? "SQUELCH PARAMETERS" : menu_page == PG_DEBUG ? "DEBUGGING" : "MENU");
         if ((menu_page == PG_FAVS || (menu_page == PG_MAIN && !st.menu_fav_shut)) && (st.nlist > 1 || stn_n > 1)) {
             char so[40];
             snprintf(so, sizeof so, "FAVOURITES SORT: %s", fav_sort_label[st.fav_sort]);
@@ -7323,11 +8162,10 @@ static void draw_overlays(void)
         }
         for (int k = 0; k < vis; k++) {
             int i = first + k;
-            char lb[120];
+            char lb[200];
             menu_label(&it[i], lb, sizeof lb);
             char *val = strchr(lb, '\t'); /* "Name\tvalue": value right-aligned */
             if (val) *val++ = 0;
-            else lb[41] = 0; /* fits the menu width */
             int iy = y + 34 + k * 22;
             int kd = it[i].kind;
             if (menu_is_header(kd)) { /* section heading: small accent text + thin line; A expands / collapses */
@@ -7347,8 +8185,12 @@ static void draw_overlays(void)
             int sub = kd == MI_LOCAL_RTL || kd == MI_BROWSE_KIWI || kd == MI_BROWSE_OWRX || kd == MI_BROWSE_SPY || kd == MI_FAVS ||
                       kd == MI_RECONNECT || kd == MI_FAV || kd == MI_STN || kd == MI_NOFAV || kd == MI_NOSTN;
             int deep = menu_page == PG_MAIN && (kd == MI_FAV || kd == MI_STN || kd == MI_NOFAV || kd == MI_NOSTN); /* FAVOURITES > section > line */
-            if (sub && !val) lb[deep ? 37 : 39] = 0;
-            text(x + 14 + (deep ? 48 : sub ? 24 : 0), iy, 2, c, lb);
+            int rdot = val && (kd == MI_LOCAL_RTL || kd == MI_BROWSE_KIWI || kd == MI_BROWSE_OWRX || kd == MI_BROWSE_SPY);
+            /* the label stops before the value (or the receiver dot): too long = cut at the edge,
+             * and on the highlighted row it scrolls back and forth so it can be read */
+            int lx = x + 14 + (deep ? 48 : sub ? 24 : 0);
+            int rlim = rdot ? x + mw - 14 - 12 - 10 : val ? x + mw - 14 - text_w(val, 2) - 14 : x + mw - 14;
+            text_marquee(lx, iy, 2, c, lb, rlim - lx, i == menu_sel);
             /* favourites: the country in yellow, as in the receiver lists; connected = green */
             uint32_t vc = kd == MI_FAV || kd == MI_STN ? C_FREQ : kd == MI_LOCAL_RTL ? C_GOOD : C_ACCENT; /* dongle ON: green */
             if (kd == MI_STT_LANG && sd.phase != STT_DL_NONE && sd.lang == it[i].arg) vc = C_WARN;
@@ -7387,21 +8229,23 @@ static void draw_overlays(void)
             const dir_entry *e = &bdir->e[browse_idx[i]];
             int y = top + k * row_h;
             if (i == browse_sel) fill(0, y, W, row_h - 2, 0xFF1C3044u);
-            char nm[64];
-            snprintf(nm, sizeof nm, "%.42s", e->name);
-            text(10, y + 4, 2, i == browse_sel ? C_TEXT : 0xFFB8C4D0u, nm);
             char us[24];
             uint32_t uc;
+            int nr; /* the name's right edge: clear of the users / HTTPS on the right */
             if (ow) {
                 snprintf(us, sizeof us, "%s", e->tls ? "HTTPS" : "");
                 uc = C_DIM;
                 text(W - 10 - text_w(us, 1), y + 6, 1, uc, us);
+                nr = W - 10 - (us[0] ? text_w(us, 1) + 12 : 0);
             } else {
                 if (e->users_max > 0) snprintf(us, sizeof us, "%d/%d", e->users, e->users_max);
                 else snprintf(us, sizeof us, "?");
                 uc = e->users_max > 0 && e->users >= e->users_max ? C_BAD : e->users_max > 0 && e->users >= e->users_max - 1 ? C_WARN : C_GOOD;
                 text(W - 10 - text_w(us, 2), y + 4, 2, uc, us);
+                nr = W - 10 - text_w(us, 2) - 14;
             }
+            /* whole name: cut at the edge, scrolling back and forth on the highlighted row */
+            text_marquee(10, y + 4, 2, i == browse_sel ? C_TEXT : 0xFFB8C4D0u, e->name, nr - 10, i == browse_sel);
             char dv[48] = ""; /* SpyServer: the device and its range, bottom right */
             if (spy) {
                 snprintf(dv, sizeof dv, "%s%s%s", e->device, e->device[0] && e->bands[0] ? " " : "", e->bands);
@@ -7421,15 +8265,14 @@ static void draw_overlays(void)
             if (dist[0]) sx = text(sx, y + 22, 1, 0xFFB8C4D0u, dist) + 12;
             else if (e->country[0]) sx += 6;
             snprintf(sub, sizeof sub, "%s%s%s", e->loc, e->ant[0] && e->loc[0] ? "  |  " : "", e->ant);
-            int maxc = (W - 70 - (dv[0] ? text_w(dv, 1) : 0) - sx) / 6; /* keep clear of SNR / version / device on the right */
-            if (maxc < 0) maxc = 0;
-            if ((int)strlen(sub) > maxc) sub[maxc] = 0;
-            text(sx, y + 22, 1, C_DIM, sub);
-            if (e->snr >= 0) {
-                char sn[16];
-                snprintf(sn, sizeof sn, "SNR %d", e->snr);
-                text(W - 10 - text_w(sn, 1), y + 22, 1, C_DIM, sn);
-            }
+            char sn[16] = "";
+            if (e->snr >= 0) snprintf(sn, sizeof sn, "SNR %d", e->snr);
+            /* keep clear of SNR / version / device on the right; highlighted row: scrolls */
+            int sr = W - 10 - (dv[0] ? text_w(dv, 1) + 10 : 0);
+            if (sn[0] && !dv[0]) sr = W - 10 - text_w(sn, 1) - 10;
+            if (ow && e->version[0]) sr = W - 10 - text_w(e->version, 1) - 6 - 10; /* "V" + version */
+            text_marquee(sx, y + 22, 1, C_DIM, sub, sr - sx, i == browse_sel);
+            if (sn[0]) text(W - 10 - text_w(sn, 1), y + 22, 1, C_DIM, sn);
         }
         if (browse_n == 0) {
             const char *m = bdir->state == DIR_LOADING ? "DOWNLOADING LIST..." : "NO RECEIVERS";
@@ -7452,6 +8295,7 @@ static void draw_overlays(void)
                 : "A CONNECT  Y SAVE FAVE  X SORT  SELECT FREE/ALL  L1/R1 PAGE  START REFRESH  B BACK");
     }
     if (gallery_open) draw_gallery();
+    if (howto_open && menu_open) draw_howto();
     if (toast[0] && (SDL_GetTicks() - toast_time < 2500 || toast_hold)) {
         /* word-wrap so a long message never runs off the screen (up to 3
          * lines at scale 2, then scale 1) */
@@ -7894,6 +8738,25 @@ static void crash_handler_install(void)
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) signal(sigs[i], crash_handler);
 }
 
+/* Live monitor feature buttons ("fn:<controls.cfg key>"): runs the function itself, no button
+ * combo needed (a mouse clicks one button at a time). Radio-screen functions close any menu /
+ * list first, like pressing them on the radio screen would need. */
+static void web_fn(const char *key)
+{
+    int f = -1;
+    for (int i = 0; i < FN_COUNT; i++)
+        if (!strcmp(ctl_fns[i].key, key)) { f = i; break; }
+    if (f < 0) { fprintf(stderr, "[remote] unknown function %s\n", key); return; }
+    fprintf(stderr, "[remote] function %s\n", key);
+    if (f == FN_SCREEN) { screen_set(screen_off); return; } /* (toggle: the page can switch it back on) */
+    if (ctl_fns[f].group != G_ALL && f != FN_MENU && f != FN_START && (cur_screen() || howto_open)) {
+        howto_open = 0;
+        menu_close();
+    }
+    if ((f == FN_MENU || f == FN_START) && cur_screen()) { menu_close(); return; } /* (Menu again closes it) */
+    run_fn(f, 0);
+}
+
 int main(int argc, char **argv)
 {
     /* Writing to a closed connection must not kill the app. OpenSSL writes with
@@ -7941,6 +8804,46 @@ int main(int argc, char **argv)
     load_stations();
     if (!st.server.host[0] && st.nlist > 0) st.server = st.list[0];
     if (shot_server) parse_server(shot_server, &st.server);
+    if (getenv("SDR_DIR_DUMP")) { /* dev aid: the KiwiSDR list as the browser has it (cached files), TSV */
+        const char *which = getenv("SDR_DIR_DUMP"); /* 1/kiwi, owrx, spy */
+        net_type nt = !strcmp(which, "owrx") ? NET_OWRX : !strcmp(which, "spy") ? NET_SPY : NET_KIWI;
+        directory *dd = dir_of(nt);
+        dir_init(dd, nt);
+        dir_load_cache(dd);
+        for (int i = 0; i < dd->n; i++) {
+            const dir_entry *e = &dd->e[i];
+            printf("%s\t%d\t%s\t%.4f\t%.4f\t%d\t%d\t%s\t%s\t%d\t%s\n", e->host, e->port, e->name, e->has_pos ? e->lat : 999.0,
+                   e->has_pos ? e->lon : 999.0, e->users, e->users_max, e->country, e->path, e->tls, e->loc);
+        }
+        return 0;
+    }
+    if (getenv("SDR_AMS_DUMP")) { /* dev aid: what AMS picks, per frequency, per receiver location */
+        static const double fz[] = { 0.2, 1.0, 7.1, 14.2, 27.185, 28.5, 29.6, 40, 50.125, 52.525, 70, 84.7, 98.7, 121.5, 125,
+                                     137.5, 144.3, 145, 156.8, 160, 162.4, 165, 180, 200, 230, 243, 250, 261.807, 275, 300,
+                                     350, 385, 399.3, 405, 420, 432.2, 433.92, 435, 446.1, 462.6, 465, 851, 868.3, 915,
+                                     1090, 1296.2, 1297 };
+        static const struct { const char *nm; double lon; } rg[] = { { "USA", -100 }, { "EUROPE", 10 }, { "PHILIPPINES", 121 }, { "JAPAN", 139.7 }, { "UNKNOWN", NAN } };
+        for (int dev = 0; dev < 2; dev++) {
+            st.server.net = dev ? NET_RTL : NET_SPY;
+            printf("== %s\n%-9s", dev ? "LOCAL DONGLE (location = yours)" : "SPYSERVER (location = the receiver's)", "MHZ");
+            for (size_t r = 0; r < sizeof rg / sizeof rg[0]; r++) printf(" | %-24s", rg[r].nm);
+            printf("\n");
+            for (size_t i = 0; i < sizeof fz / sizeof fz[0]; i++) {
+                printf("%-9g", fz[i]);
+                for (size_t r = 0; r < sizeof rg / sizeof rg[0]; r++) {
+                    st.server.has_pos = !isnan(rg[r].lon);
+                    st.server.lon = rg[r].lon;
+                    st.my_lon = rg[r].lon;
+                    const band_def *b = auto_band_at((long long)(fz[i] * 1e6 + 0.5));
+                    char c[40];
+                    snprintf(c, sizeof c, "%s %s", b ? modes[b->mode].name : "-", b ? b->name : "(mode kept)");
+                    printf(" | %-24s", c);
+                }
+                printf("\n");
+            }
+        }
+        return 0;
+    }
 
     trace("SDL init");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK) != 0) {
@@ -7970,6 +8873,8 @@ int main(int argc, char **argv)
 
     bm_init("."); /* the app runs in its own folder; the shared layout file is ../buttons.cfg */
     ctl_init(ctl_fns, FN_COUNT, ctl_groups, G_COUNT, ".", ctl_ctx, ctl_toast); /* Settings > Controls: controls.cfg */
+    ctl.stick_group = G_STICKS; /* the stick on/off rows go in JOYSTICKS */
+    ctl.marquee = bm_marquee;   /* long labels / combos scroll instead of overlapping */
     /* save station is UP + X + Y (v1.1.0; Left and Right clashed with tuning / PPM): an older
      * controls.cfg still holding an earlier default (LEFT or RIGHT + X + Y) is moved along,
      * a different own binding is kept */
@@ -7984,10 +8889,18 @@ int main(int argc, char **argv)
     }
     for (int i = 0; i < SDL_NumJoysticks(); i++) {
         SDL_Joystick *j = SDL_JoystickOpen(i);
+        if (j && SDL_JoystickNumAxes(j) >= 4) rstick_ok = 1; /* RG35XX H: second stick */
         if (j)
             fprintf(stderr, "joystick %d: %s buttons=%d hats=%d axes=%d\n", i, SDL_JoystickName(j),
                     SDL_JoystickNumButtons(j), SDL_JoystickNumHats(j), SDL_JoystickNumAxes(j));
     }
+    /* right-stick rows only on a device that has one (H; not the Plus). PC keeps them (dev tests). */
+#ifdef RG35XX
+    ctl.no_sticks = !rstick_ok;
+#else
+    ctl.no_sticks = getenv("SDR_NO_RSTICK") != NULL; /* dev aid: the Plus view */
+    if (getenv("SDR_LS_OFF")) ctl.ls_off = 1; /* dev aid: Controls page with the left stick off */
+#endif
 
     build_palette();
     battery_find();
@@ -8027,7 +8940,7 @@ int main(int argc, char **argv)
         else if (!strcmp(p, "help")) { help_open = 1; help_scroll = 0; }
         else if (!strcmp(p, "main")) menu_open_page(PG_MAIN);
         else menu_open_page(!strcmp(p, "wifi") ? PG_WIFI : !strcmp(p, "bt") ? PG_BT : !strcmp(p, "stt") ? PG_STT :
-                       !strcmp(p, "favs") ? PG_FAVS : !strcmp(p, "sql") ? PG_SQL :
+                       !strcmp(p, "favs") ? PG_FAVS : !strcmp(p, "sql") ? PG_SQL : !strcmp(p, "debug") ? PG_DEBUG :
                        !strcmp(p, "lang") ? PG_STT_LANG : PG_SETTINGS);
     }
     stt_init(); /* idle until X: nothing is loaded at start */
@@ -8049,6 +8962,14 @@ int main(int argc, char **argv)
 
     while (!quit) {
         Uint32 t0 = SDL_GetTicks();
+        if (rtl_rate_exp_was) { /* once, on the first frame (a toast set during start-up would time out unseen) */
+            if (is_rtl()) {
+                char m[120];
+                snprintf(m, sizeof m, "Sample rate back to 2.048 MHz at start (%.3f MHz is experimental)", rtl_rate_exp_was / 1e6);
+                show_toast(m);
+            }
+            rtl_rate_exp_was = 0;
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) handle_event(&e);
         process_repeat();
@@ -8071,15 +8992,23 @@ int main(int argc, char **argv)
                 l = strlen(rp);
                 fprintf(stderr, "[remote] press %s\n", rp);
             }
+            if (one && !strncmp(one, "fn:", 3)) {
+                char k[64];
+                snprintf(k, sizeof k, "%.*s", (int)(l > 3 ? l - 3 : 0), one + 3);
+                web_fn(k);
+                one = NULL;
+            }
             if (one) {
-                static const char *names[A_COUNT] = { "left", "right", "up", "down", "a", "b", "x", "y", "l1", "r1",
-                                                      "l2", "r2", "select", "start", "menu", "volup", "voldn" };
+                static const char *names[A_ALL] = { "left", "right", "up", "down", "a", "b", "x", "y", "l1", "r1",
+                                                    "l2", "r2", "select", "start", "menu", "volup", "voldn", "l3", "r3",
+                                                    "rs_up", "rs_down", "rs_left", "rs_right",
+                                                    "ls_up", "ls_down", "ls_left", "ls_right" };
                 int held[4], nh = 0; /* "x+y" = hold both, then release */
                 for (const char *t = one; t < one + l && nh < 4;) {
                     size_t tl = strcspn(t, "+,");
                     if (t + tl > one + l) tl = (size_t)(one + l - t);
-                    for (int a = 0; a < A_COUNT; a++)
-                        if (strlen(names[a]) == tl && !strncasecmp(t, names[a], tl)) { set_pressed(a, 1); held[nh++] = a; }
+                    for (int a = 0; a < A_ALL; a++)
+                        if (names[a][0] && strlen(names[a]) == tl && !strncasecmp(t, names[a], tl)) { set_pressed(a, 1); held[nh++] = a; }
                     t += tl;
                     if (*t == '+') t++;
                 }
@@ -8096,14 +9025,30 @@ int main(int argc, char **argv)
             static Uint32 last_state;
             if (st.web_on && SDL_GetTicks() - last_state > 500) {
                 last_state = SDL_GetTicks();
-                char js[1024];
+                char js[1536], rxname[96];
+                snprintf(rxname, sizeof rxname, "%s", st.server.name);
+                for (char *c = rxname; *c; c++)
+                    if (*c == '"' || *c == '\\' || (unsigned char)*c < 32) *c = ' ';
+                int bwv = modes[st.mode].bw[st.bwi], sv = steps[st.step];
+                char gtxt[24];
+                if (st.rtl_gain == RTL_GAIN_BY_BAND) {
+                    int gn = R ? rtl_gain_now(R) : -1;
+                    if (gn >= 0) snprintf(gtxt, sizeof gtxt, "AUTO %.1f", gn / 10.0);
+                    else snprintf(gtxt, sizeof gtxt, "AUTO");
+                } else snprintf(gtxt, sizeof gtxt, "%.1f DB", st.rtl_gain / 10.0);
+                const char *netn = st.server.net == NET_OWRX ? "owrx" : st.server.net == NET_SPY ? "spy" : is_rtl() ? "rtl" : "kiwi";
                 snprintf(js, sizeof js,
-                         "{\"freq_hz\":%lld,\"mode\":\"%s\",\"vol\":%d,\"muted\":%d,\"sql\":%d,\"nr\":%d,"
+                         "{\"freq_hz\":%lld,\"mode\":\"%s\",\"bw\":%d,\"step\":%d,\"vol\":%d,\"muted\":%d,\"sql\":%d,\"nr\":%d,"
                          "\"receiver\":\"%s\",\"host\":\"%s:%d\",\"net\":\"%s\",\"menu_open\":%d,\"menu_page\":%d,"
-                         "\"menu_sel\":%d,\"screen_off\":%d,\"stt\":%d,\"cwdec\":%d,\"sstv\":%d,\"uptime_s\":%u}",
-                         st.freq, modes[st.mode].name, st.vol, st.muted, st.sql, st.nr, st.server.name,
-                         st.server.host, st.server.port, st.server.net == NET_OWRX ? "owrx" : "kiwi", menu_open,
-                         menu_page, menu_sel, screen_off, st.stt, st.cwdec, st.sstv, SDL_GetTicks() / 1000);
+                         "\"menu_sel\":%d,\"screen_off\":%d,\"stt\":%d,\"stt_large\":%d,\"cwdec\":%d,\"sstv\":%d,"
+                         "\"ats\":%d,\"ams\":%d,\"stereo\":%d,\"locked\":%d,\"wclock\":%d,\"songs\":%d,"
+                         "\"sleep_min\":%d,\"rtl\":%d,\"bias\":%d,\"gain\":\"%s\",\"rate\":%d,\"ppm\":%d,\"bat\":%d,\"uptime_s\":%u}",
+                         st.freq, modes[st.mode].name, bwv, sv, st.vol, st.muted, st.sql, st.nr, rxname,
+                         st.server.host, st.server.port, netn, menu_open || cur_screen() != 0,
+                         menu_page, menu_sel, screen_off, st.stt, st.stt_large, st.cwdec, st.sstv,
+                         ats_on, st.automode, st.stereo, st.locked, wc_open, song_open,
+                         sleep_min ? (sleep_left_ms() + 59999) / 60000 : 0, is_rtl(), rtl_bias, gtxt, st.rtl_rate, st.rtl_ppm, bat_pct,
+                         SDL_GetTicks() / 1000);
                 for (char *c = js; *c; c++)
                     if (*c == '\\' || (unsigned char)*c < 32) *c = ' ';
                 remote_set_state(js);
